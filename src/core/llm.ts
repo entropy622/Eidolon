@@ -613,6 +613,167 @@ function runMockCognitiveStep(
   };
 }
 
+function normalizeModelName(modelId: string): string {
+  const trimmed = (modelId || '').trim().toLowerCase();
+  const parts = trimmed.split('/');
+  return parts[parts.length - 1] || trimmed;
+}
+
+/**
+ * Models known to disallow custom `temperature` values (e.g. OpenAI GPT-5 / o-series, DeepSeek reasoner).
+ * For these models we proactively omit `temperature` so the provider uses its required default.
+ */
+export function supportsCustomTemperature(modelId: string): boolean {
+  const base = normalizeModelName(modelId);
+  if (!base) return true;
+  if (/^gpt-5(?:$|[-_.:])/i.test(base)) return false;
+  if (/^o[134](?:$|[-_.:])/i.test(base)) return false;
+  if (/deepseek[-_]?r1|deepseek[-_]?reasoner/i.test(base)) return false;
+  if (/codex[-_]?mini|gpt-5.*codex/i.test(base)) return false;
+  return true;
+}
+
+function collectErrorText(err: unknown): string {
+  if (!err) return '';
+  const parts: string[] = [];
+  const visit = (value: unknown, depth: number) => {
+    if (!value || depth > 3) return;
+    if (typeof value === 'string') {
+      parts.push(value);
+      return;
+    }
+    if (typeof value === 'object') {
+      const obj = value as Record<string, unknown>;
+      if (typeof obj.message === 'string') parts.push(obj.message);
+      if (typeof obj.responseBody === 'string') parts.push(obj.responseBody);
+      if (obj.data && typeof obj.data === 'object') {
+        try {
+          parts.push(JSON.stringify(obj.data));
+        } catch {
+          // ignore
+        }
+      }
+      if (obj.cause) visit(obj.cause, depth + 1);
+    }
+  };
+  visit(err, 0);
+  return parts.join('\n');
+}
+
+export function isTemperatureUnsupportedError(err: unknown): boolean {
+  const text = collectErrorText(err);
+  if (!text) return false;
+  return (
+    /temperature[\s\S]{0,120}(?:not support|unsupported|only\s+the\s+default|must\s+be|invalid|cannot\s+be)/i.test(
+      text,
+    ) ||
+    /(?:unsupported\s+(?:value|parameter)|invalid\s+(?:value|parameter))[\s\S]{0,80}temperature/i.test(
+      text,
+    )
+  );
+}
+
+export function isMaxTokensUnsupportedError(err: unknown): boolean {
+  const text = collectErrorText(err);
+  if (!text) return false;
+  return (
+    /max_tokens[\s\S]{0,120}(?:not support|unsupported|max_completion_tokens|invalid)/i.test(text) ||
+    /(?:unsupported\s+(?:value|parameter)|invalid\s+(?:value|parameter))[\s\S]{0,80}max_tokens/i.test(
+      text,
+    )
+  );
+}
+
+function isSystemRoleUnsupportedError(err: unknown): boolean {
+  const text = collectErrorText(err);
+  if (!text) return false;
+  return (
+    /role[\s'"]*system[\s\S]{0,80}(?:not support|unsupported|invalid|not allowed)/i.test(text) ||
+    /system[\s\S]{0,40}message[\s\S]{0,60}(?:not support|unsupported)/i.test(text)
+  );
+}
+
+export interface CompatibleGenerateInput {
+  model: LanguageModel;
+  spec: ModelSpec;
+  system?: string;
+  prompt: string;
+  images?: Array<{ label: string; dataUrl: string }>;
+  maxOutputTokens?: number;
+  abortSignal?: AbortSignal;
+}
+
+export async function generateTextCompatible(
+  input: CompatibleGenerateInput,
+  runner: (opts: any) => Promise<Awaited<ReturnType<typeof generateText>>> = generateText as any,
+): Promise<Awaited<ReturnType<typeof generateText>>> {
+  let includeTemperature =
+    supportsCustomTemperature(input.spec.model) &&
+    typeof input.spec.temperature === 'number' &&
+    Number.isFinite(input.spec.temperature);
+  let includeMaxTokens = Boolean(input.maxOutputTokens && input.maxOutputTokens > 0);
+  let includeSystem = Boolean(input.system);
+  let includeImages = Boolean(input.images && input.images.length > 0);
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const effectivePrompt =
+      !includeSystem && input.system ? `[系统指令]\n${input.system}\n\n${input.prompt}` : input.prompt;
+    const opts: Record<string, unknown> = {
+      model: input.model,
+    };
+    if (includeSystem && input.system) {
+      opts.system = input.system;
+    }
+    if (includeTemperature) {
+      opts.temperature = input.spec.temperature;
+    }
+    if (includeMaxTokens && input.maxOutputTokens) {
+      opts.maxOutputTokens = input.maxOutputTokens;
+    }
+    if (input.abortSignal) {
+      opts.abortSignal = input.abortSignal;
+    }
+    if (includeImages && input.images && input.images.length > 0) {
+      opts.messages = [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: effectivePrompt },
+            ...input.images.map((img) => ({ type: 'image' as const, image: img.dataUrl })),
+          ],
+        },
+      ];
+    } else {
+      opts.prompt = effectivePrompt;
+    }
+
+    try {
+      return await runner(opts);
+    } catch (err) {
+      if (includeTemperature && isTemperatureUnsupportedError(err)) {
+        includeTemperature = false;
+        continue;
+      }
+      if (includeMaxTokens && isMaxTokensUnsupportedError(err)) {
+        includeMaxTokens = false;
+        continue;
+      }
+      if (includeSystem && isSystemRoleUnsupportedError(err)) {
+        includeSystem = false;
+        continue;
+      }
+      if (includeImages) {
+        // Fallback gracefully if the active model/gateway is text-only and rejects image parts
+        includeImages = false;
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw new Error('Model invocation failed after compatibility retries.');
+}
+
 export async function testModelConnection(spec: ModelSpec): Promise<ConnectionTestResult> {
   const started = Date.now();
   if (spec.provider === 'mock') {
@@ -624,11 +785,12 @@ export async function testModelConnection(spec: ModelSpec): Promise<ConnectionTe
   }
   try {
     const model = buildLanguageModel(spec);
-    const result = await generateText({
+    const result = await generateTextCompatible({
       model,
+      spec,
       prompt: '请只回复四个字：连接成功',
-      maxOutputTokens: 32,
-      abortSignal: AbortSignal.timeout(20_000),
+      maxOutputTokens: supportsCustomTemperature(spec.model) ? 32 : undefined,
+      abortSignal: AbortSignal.timeout(35_000),
     });
     return {
       ok: true,
@@ -656,43 +818,14 @@ export class MultiProviderLlm implements LlmAdapter {
     }
 
     const model = buildLanguageModel(spec);
-    const baseOptions: Record<string, unknown> = {
+    const result = await generateTextCompatible({
       model,
+      spec,
       system: bundle.system,
-      temperature: spec.temperature,
-    };
-    if (spec.maxTokens && spec.maxTokens > 0) {
-      baseOptions.maxOutputTokens = spec.maxTokens;
-    }
-
-    let result: Awaited<ReturnType<typeof generateText>>;
-    if (bundle.images && bundle.images.length > 0) {
-      try {
-        result = await generateText({
-          ...(baseOptions as any),
-          messages: [
-            {
-              role: 'user',
-              content: [
-                { type: 'text', text: bundle.user },
-                ...bundle.images.map((img) => ({ type: 'image' as const, image: img.dataUrl })),
-              ],
-            },
-          ],
-        });
-      } catch {
-        // Fallback gracefully if the active model/gateway is text-only and rejects image parts
-        result = await generateText({
-          ...(baseOptions as any),
-          prompt: bundle.user,
-        });
-      }
-    } else {
-      result = await generateText({
-        ...(baseOptions as any),
-        prompt: bundle.user,
-      });
-    }
+      prompt: bundle.user,
+      images: bundle.images,
+      maxOutputTokens: spec.maxTokens && spec.maxTokens > 0 ? spec.maxTokens : undefined,
+    });
 
     const rawText = result.text ?? '';
     let decision = parseCognitiveDecision(rawText, event);
@@ -706,12 +839,12 @@ export class MultiProviderLlm implements LlmAdapter {
       (!decision.toolCalls || decision.toolCalls.length === 0) &&
       looksLikeJsonPayload(rawText)
     ) {
-      const retry = await generateText({
+      const retry = await generateTextCompatible({
         model,
+        spec,
         system:
           '请根据上一轮对话，直接输出一个完整合法的 JSON 对象：{"reflection":"一句话想法","action":"speak","message":"给用户的自然中文回复"}。确保 JSON 闭合完整。',
         prompt: `用户刚刚说：${event.text}\n你刚才未写完的草稿片段：${rawText.slice(0, 1200)}`,
-        temperature: spec.temperature,
       });
       const retryText = retry.text ?? '';
       const retried = parseCognitiveDecision(retryText, event);

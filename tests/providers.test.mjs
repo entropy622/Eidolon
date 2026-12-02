@@ -5,7 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PROVIDER_LIST, PROVIDER_PRESETS } from '../src/core/providers.ts';
 import { ensureEnvTemplate, listDetectedEnvKeys, loadEidolonEnv, parseEnvFile } from '../src/core/env.ts';
-import { testModelConnection } from '../src/core/llm.ts';
+import {
+  generateTextCompatible,
+  isMaxTokensUnsupportedError,
+  isTemperatureUnsupportedError,
+  supportsCustomTemperature,
+  testModelConnection,
+} from '../src/core/llm.ts';
 
 test('PROVIDER_PRESETS exposes all 14 providers with valid defaults', () => {
   assert.equal(PROVIDER_LIST.length, 14);
@@ -71,4 +77,104 @@ test('testModelConnection succeeds on mock provider and reports friendly error w
   } finally {
     if (prev !== undefined) process.env.DEEPSEEK_API_KEY = prev;
   }
+});
+
+test('supportsCustomTemperature and error matchers handle GPT-5 / o-series / reasoning models', () => {
+  for (const fixedTempModel of [
+    'gpt-5',
+    'gpt-5-mini',
+    'gpt-5-nano',
+    'gpt-5.1',
+    'openai/gpt-5',
+    'o1',
+    'o3-mini',
+    'o4-mini',
+    'openai/o4-mini',
+    'deepseek-reasoner',
+    'deepseek-ai/DeepSeek-R1',
+  ]) {
+    assert.equal(supportsCustomTemperature(fixedTempModel), false, `expected false for ${fixedTempModel}`);
+  }
+
+  for (const standardModel of [
+    'gpt-4.1',
+    'gpt-4.1-mini',
+    'gpt-4o',
+    'deepseek-chat',
+    'deepseek-v4.1-flash-external',
+    'claude-sonnet-4-5',
+    'gemini-2.5-flash',
+  ]) {
+    assert.equal(supportsCustomTemperature(standardModel), true, `expected true for ${standardModel}`);
+  }
+
+  assert.equal(
+    isTemperatureUnsupportedError(
+      new Error(
+        "Unsupported value: 'temperature' does not support 0.7 with this model. Only the default (1) value is supported.",
+      ),
+    ),
+    true,
+  );
+  assert.equal(
+    isMaxTokensUnsupportedError(
+      new Error(
+        "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+      ),
+    ),
+    true,
+  );
+});
+
+test('generateTextCompatible proactively omits temperature for gpt-5 and auto-retries on custom gateway errors', async () => {
+  const gpt5Calls = [];
+  await generateTextCompatible(
+    {
+      model: {},
+      spec: { provider: 'openai', model: 'gpt-5', temperature: 0.7, maxTokens: 0 },
+      system: 'sys',
+      prompt: 'hi',
+    },
+    async (opts) => {
+      gpt5Calls.push(opts);
+      return { text: 'ok', usage: {} };
+    },
+  );
+  assert.equal(gpt5Calls.length, 1);
+  assert.equal('temperature' in gpt5Calls[0], false);
+
+  // Unknown custom alias that rejects temperature & max_tokens, with an attached image preserved across retries
+  const customCalls = [];
+  const res = await generateTextCompatible(
+    {
+      model: {},
+      spec: { provider: 'custom', model: 'corp-next-reasoning', temperature: 0.7, maxTokens: 512 },
+      system: 'sys',
+      prompt: 'describe',
+      images: [{ label: 'shot', dataUrl: 'data:image/png;base64,AAAA' }],
+      maxOutputTokens: 512,
+    },
+    async (opts) => {
+      customCalls.push({ ...opts });
+      if ('temperature' in opts) {
+        throw new Error(
+          "Unsupported value: 'temperature' does not support 0.7 with this model. Only the default (1) value is supported.",
+        );
+      }
+      if ('maxOutputTokens' in opts) {
+        throw new Error(
+          "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+        );
+      }
+      return { text: 'recovered', usage: {} };
+    },
+  );
+  assert.equal(res.text, 'recovered');
+  assert.equal(customCalls.length, 3);
+  assert.equal(customCalls[0].temperature, 0.7);
+  assert.equal('temperature' in customCalls[1], false);
+  assert.equal(customCalls[1].maxOutputTokens, 512);
+  assert.equal('temperature' in customCalls[2], false);
+  assert.equal('maxOutputTokens' in customCalls[2], false);
+  assert.ok(Array.isArray(customCalls[2].messages), 'images should be preserved when retrying param errors');
 });
