@@ -87,8 +87,10 @@ export function App() {
   const [chatInput, setChatInput] = useState('');
   const streamEndRef = useRef<HTMLDivElement>(null);
 
-  // World Browser URL bar
+  // World Browser & QQ IP helper
   const [browserUrlInput, setBrowserUrlInput] = useState('https://www.bilibili.com');
+  const [detectedIp, setDetectedIp] = useState('');
+  const [detectingIp, setDetectingIp] = useState(false);
 
   // Lab state
   const [signalInput, setSignalInput] = useState('');
@@ -193,7 +195,7 @@ export function App() {
 
   const sendChat = () => {
     const text = chatInput.trim();
-    if (!text || snapshot.busy) return;
+    if (!text) return;
     setChatInput('');
     void run(() => window.eidolon.invoke('send_message', { text }));
   };
@@ -376,7 +378,11 @@ export function App() {
 
             <div className="composer">
               <textarea
-                placeholder="和她聊点什么…（Enter 发送，Shift+Enter 换行）"
+                placeholder={
+                  snapshot.busy
+                    ? '她正在逛/思考中，你也可以随时插话发消息（Enter 发送，Shift+Enter 换行）…'
+                    : '和她聊点什么…（Enter 发送，Shift+Enter 换行）'
+                }
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -386,9 +392,12 @@ export function App() {
                   }
                 }}
               />
-              <div className="row" style={{ justifyContent: 'flex-end' }}>
-                <button type="button" className="btn primary" disabled={snapshot.busy || !chatInput.trim()} onClick={sendChat}>
-                  {snapshot.busy ? (snapshot.liveToolStatus || '思考中…') : '发送'}
+              <div className="row" style={{ justifyContent: snapshot.busy ? 'space-between' : 'flex-end' }}>
+                {snapshot.busy && (
+                  <span className="meta">{snapshot.liveToolStatus || '正在思考中…（发送后会立刻看到你的新消息）'}</span>
+                )}
+                <button type="button" className="btn primary" disabled={!chatInput.trim()} onClick={sendChat}>
+                  {snapshot.busy ? '插话发送' : '发送'}
                 </button>
               </div>
             </div>
@@ -399,65 +408,159 @@ export function App() {
         {tab === 'world' && settingsDraft && (
           <div className="scroll-pane">
             <div className="container">
-              {/* QQ OneBot v11 Bridge */}
+              {/* QQ Bridge: Official QQ Bot (Direct) + OneBot v11 */}
               <div className="card">
                 <div className="row">
                   <div>
-                    <h2>QQ 连接（OneBot v11 · 兼容 LuckyLillia / NapCat / Lagrange）</h2>
+                    <h2>QQ 连接（支持官方 QQ 机器人直连 / OneBot v11）</h2>
                     <p className="meta">
-                      通过本地 QQ 桥接器扫码登录后，她就能实时看到 QQ 群聊和私聊，并在需要时主动回复。
+                      推荐用「QQ 官方机器人」直接填 AppID 和 AppSecret 直连腾讯官方接口，不需要开任何第三方软件；也可以切到 OneBot v11 接个人 QQ。
                     </p>
                   </div>
                   <span className={`badge ${world.qq.connected ? 'causal' : 'silent'}`}>
-                    {world.qq.connected ? `已连接 (${world.qq.selfId || 'QQ'})` : world.qq.enabled ? '等待本地 QQ 启动…' : '未启用'}
+                    {world.qq.connected ? `已连接 (${world.qq.selfId || 'QQ'})` : world.qq.enabled ? '连接中…' : '未启用'}
                   </span>
                 </div>
 
-                <div className="stat-box" style={{ marginTop: 12 }}>
-                  <div className="row">
-                    <div>
-                      <div className="stat-label">三步连上 QQ（端口 3001 已帮你预配好）</div>
-                      <p className="meta" style={{ marginTop: 4 }}>
-                        1. 点击右侧「启动 QQ 扫码器」打开 LuckyLillia → 2. 用手机 QQ 扫码登录 → 3. 点击下方「保存并连接 QQ」即可自动连上！
-                      </p>
+                <div className="actions" style={{ marginTop: 12 }}>
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    aria-pressed={settingsDraft.qqMode === 'official'}
+                    onClick={() => setSettingsDraft({ ...settingsDraft, qqMode: 'official' })}
+                  >
+                    QQ 官方机器人（直连 · 推荐）
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    aria-pressed={settingsDraft.qqMode === 'onebot'}
+                    onClick={() => setSettingsDraft({ ...settingsDraft, qqMode: 'onebot' })}
+                  >
+                    OneBot v11（个人 QQ / LuckyLillia / NapCat）
+                  </button>
+                </div>
+
+                {world.qq.lastError && <p className="meta" style={{ color: '#b94b78', marginTop: 10 }}>{world.qq.lastError}</p>}
+
+                {settingsDraft.qqMode === 'official' ? (
+                  <>
+                    <div className="stat-box" style={{ marginTop: 12 }}>
+                      <div className="row">
+                        <div>
+                          <div className="stat-label">官方机器人 2 步直连（无需开 LuckyLillia）</div>
+                          <p className="meta" style={{ marginTop: 4 }}>
+                            1. 去 QQ 开放平台（<code>q.qq.com</code>）→ 开发设置 → <b>IP 白名单</b>，把本机国内出口 IP 加进去；
+                            2. 在下方填入 <b>AppID</b> 和 <b>AppSecret</b>，点「保存并连接 QQ」即可！
+                          </p>
+                          {detectedIp && (
+                            <p style={{ margin: '6px 0 0', fontSize: 13, color: '#065f46' }}>
+                              ✅ 当前国内出口 IP：<code>{detectedIp}</code>（请把这个 IP 填进 q.qq.com 白名单）
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={detectingIp}
+                          onClick={() =>
+                            void run(async () => {
+                              setDetectingIp(true);
+                              try {
+                                const res = await window.eidolon.invoke('detect_public_ip');
+                                setDetectedIp(res?.ip || '检测失败');
+                              } finally {
+                                setDetectingIp(false);
+                              }
+                            })
+                          }
+                        >
+                          {detectingIp ? '检测中…' : '检测本机国内 IP'}
+                        </button>
+                      </div>
                     </div>
-                    {world.qqBridgeInstalled && (
-                      <button
-                        type="button"
-                        className="btn primary"
-                        onClick={() => void run(() => window.eidolon.invoke('launch_qq_bridge'), '已启动 LuckyLillia QQ 扫码器，请用手机 QQ 扫码登录')}
-                      >
-                        启动 QQ 扫码器
-                      </button>
-                    )}
-                  </div>
-                </div>
 
-                {world.qq.lastError && <p className="meta" style={{ color: '#b94b78', marginTop: 8 }}>{world.qq.lastError}</p>}
+                    <div className="grid-2" style={{ marginTop: 12 }}>
+                      <label className="field">
+                        <span>机器人 AppID</span>
+                        <input
+                          value={settingsDraft.qqBotAppId}
+                          onChange={(e) => setSettingsDraft({ ...settingsDraft, qqBotAppId: e.target.value })}
+                          placeholder="例如 102659972"
+                        />
+                      </label>
+                      <label className="field">
+                        <span>机器人 AppSecret</span>
+                        <input
+                          type="password"
+                          value={settingsDraft.qqBotAppSecret}
+                          onChange={(e) => setSettingsDraft({ ...settingsDraft, qqBotAppSecret: e.target.value })}
+                          placeholder="在 q.qq.com 开发设置里获取"
+                        />
+                      </label>
+                      <label className="field" style={{ gridColumn: '1 / -1' }}>
+                        <span>可选发言白名单（group_openid / user_openid，逗号分隔；留空 = 不限制）</span>
+                        <input value={settingsDraft.qqAllowedTargets} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqAllowedTargets: e.target.value })} placeholder="留空表示不加限制" />
+                      </label>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="stat-box" style={{ marginTop: 12 }}>
+                      <div className="row">
+                        <div>
+                          <div className="stat-label">OneBot v11 个人 QQ 接入（端口 3001）</div>
+                          <p className="meta" style={{ marginTop: 4 }}>
+                            1. 启动 LuckyLillia → 2. 在「NTQQ 协议」扫码登录个人 QQ → 3. 确认「OneBot 11」正向 WebSocket 端口为 3001 → 4. 点下方保存连接。
+                          </p>
+                        </div>
+                        {world.qqBridgeInstalled && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => void run(() => window.eidolon.invoke('launch_qq_bridge'), '已启动 LuckyLillia')}
+                          >
+                            启动 LuckyLillia
+                          </button>
+                        )}
+                      </div>
+                    </div>
 
-                <div className="grid-2" style={{ marginTop: 12 }}>
-                  <label className="field">
-                    <span>本地 WebSocket 地址（默认不用改）</span>
-                    <input value={settingsDraft.qqWsUrl} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqWsUrl: e.target.value })} placeholder="ws://127.0.0.1:3001" />
-                  </label>
-                  <label className="field">
-                    <span>Access Token（默认留空）</span>
-                    <input type="password" value={settingsDraft.qqAccessToken} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqAccessToken: e.target.value })} placeholder="如果桥接器没设密码就留空" />
-                  </label>
-                  <label className="field" style={{ gridColumn: '1 / -1' }}>
-                    <span>可选发言白名单（QQ 号 / 群号，逗号分隔；留空 = 不限制）</span>
-                    <input value={settingsDraft.qqAllowedTargets} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqAllowedTargets: e.target.value })} placeholder="留空表示不加限制" />
-                  </label>
-                </div>
+                    <div className="grid-2" style={{ marginTop: 12 }}>
+                      <label className="field">
+                        <span>本地 WebSocket 地址（默认 3001）</span>
+                        <input value={settingsDraft.qqWsUrl} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqWsUrl: e.target.value })} placeholder="ws://127.0.0.1:3001" />
+                      </label>
+                      <label className="field">
+                        <span>Access Token（默认留空）</span>
+                        <input type="password" value={settingsDraft.qqAccessToken} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqAccessToken: e.target.value })} placeholder="如果桥接器没设密码就留空" />
+                      </label>
+                      <label className="field" style={{ gridColumn: '1 / -1' }}>
+                        <span>可选发言白名单（QQ 号 / 群号，逗号分隔；留空 = 不限制）</span>
+                        <input value={settingsDraft.qqAllowedTargets} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqAllowedTargets: e.target.value })} placeholder="留空表示不加限制" />
+                      </label>
+                    </div>
+                  </>
+                )}
 
                 <div className="row" style={{ marginTop: 12 }}>
                   <div className="actions">
-                    <button type="button" className="btn" aria-pressed={settingsDraft.qqEnabled} onClick={() => setSettingsDraft({ ...settingsDraft, qqEnabled: !settingsDraft.qqEnabled })}>
-                      QQ 连接：{settingsDraft.qqEnabled ? '开启' : '关闭'}
+                    <button
+                      type="button"
+                      className="btn"
+                      aria-pressed={settings.qqEnabled}
+                      onClick={() => void applySettingsPatch({ qqEnabled: !settings.qqEnabled }, settings.qqEnabled ? '已关闭 QQ 连接' : '已开启 QQ 连接')}
+                    >
+                      QQ 连接：{settings.qqEnabled ? '开启' : '关闭'}
                     </button>
                     <button type="button" className="btn" aria-pressed={settingsDraft.qqAutoWakeOnMessage} onClick={() => setSettingsDraft({ ...settingsDraft, qqAutoWakeOnMessage: !settingsDraft.qqAutoWakeOnMessage })}>
                       收到 QQ 消息自动醒来：{settingsDraft.qqAutoWakeOnMessage ? '开启' : '关闭'}
                     </button>
+                    {settingsDraft.qqMode === 'official' && (
+                      <button type="button" className="btn ghost" aria-pressed={settingsDraft.qqBotSandbox} onClick={() => setSettingsDraft({ ...settingsDraft, qqBotSandbox: !settingsDraft.qqBotSandbox })}>
+                        沙箱环境：{settingsDraft.qqBotSandbox ? '是' : '否（正式）'}
+                      </button>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -465,13 +568,17 @@ export function App() {
                     onClick={() =>
                       void applySettingsPatch(
                         {
-                          qqEnabled: settingsDraft.qqEnabled,
+                          qqEnabled: true,
+                          qqMode: settingsDraft.qqMode,
+                          qqBotAppId: settingsDraft.qqBotAppId,
+                          qqBotAppSecret: settingsDraft.qqBotAppSecret,
+                          qqBotSandbox: settingsDraft.qqBotSandbox,
                           qqWsUrl: settingsDraft.qqWsUrl,
                           qqAccessToken: settingsDraft.qqAccessToken,
                           qqAutoWakeOnMessage: settingsDraft.qqAutoWakeOnMessage,
                           qqAllowedTargets: settingsDraft.qqAllowedTargets,
                         },
-                        'QQ 连接设置已保存',
+                        settingsDraft.qqMode === 'official' ? 'QQ 官方机器人配置已保存，正在直连…' : 'OneBot v11 配置已保存，正在连接…',
                       )
                     }
                   >

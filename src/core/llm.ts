@@ -95,8 +95,137 @@ function approxTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 3.2));
 }
 
+function stripReasoningAndFences(raw: string): string {
+  return raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
+    .trim();
+}
+
+export function looksLikeJsonPayload(raw: string): boolean {
+  const s = stripReasoningAndFences(raw);
+  if (!s) return false;
+  if (s.startsWith('{') || /^```(?:json)?/i.test(s)) return true;
+  return /"(?:reflection|action|toolCalls|memoryWrites|nextWakeupSeconds|goalUpdates)"\s*:/.test(s);
+}
+
+/**
+ * Best-effort structural repair for JSON cut off mid-generation (e.g. max_tokens truncation).
+ * Recovers already-completed fields like action/toolCalls/message/reflection cleanly.
+ */
+export function repairTruncatedJson(raw: string): string | null {
+  const cleaned = stripReasoningAndFences(raw)
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+  const start = cleaned.indexOf('{');
+  if (start === -1) return null;
+  const src = cleaned.slice(start);
+
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  let out = '';
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    out += ch;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      stack.push('}');
+    } else if (ch === '[') {
+      stack.push(']');
+    } else if (ch === '}' || ch === ']') {
+      if (stack.length > 0 && stack[stack.length - 1] === ch) {
+        stack.pop();
+        if (stack.length === 0) {
+          return out;
+        }
+      }
+    }
+  }
+
+  // Close unfinished string if truncated inside quotes
+  if (inString) {
+    if (escaped) out = out.slice(0, -1);
+    out += '"';
+  }
+
+  // Remove incomplete trailing key/value fragments iteratively
+  let trimmed = out.trimEnd();
+  for (let pass = 0; pass < 8; pass++) {
+    const before = trimmed;
+    // Trailing comma
+    trimmed = trimmed.replace(/,\s*$/, '');
+    // Dangling key + colon without value:  , "foo":  or  { "foo":
+    trimmed = trimmed.replace(/([,{])\s*"(?:\\.|[^"\\])*"\s*:\s*$/, '$1');
+    // Dangling bare key inside object without colon:  , "foo"  or  { "foo"
+    trimmed = trimmed.replace(/([,{])\s*"(?:\\.|[^"\\])*"\s*$/, '$1');
+    // Dangling trailing incomplete token after colon (e.g. : tru, : -, : nul)
+    trimmed = trimmed.replace(/([,{])\s*"(?:\\.|[^"\\])*"\s*:\s*(?:tru?e?|fals?e?|nul?l?|-?\d*\.?)\s*$/, '$1');
+    // Empty dangling object at end of array after comma: , {
+    trimmed = trimmed.replace(/,\s*\{\s*$/, '');
+    // Trailing comma again
+    trimmed = trimmed.replace(/,\s*$/, '');
+    if (trimmed === before) break;
+  }
+
+  // Recompute remaining unclosed braces/brackets on trimmed result
+  const finalStack: string[] = [];
+  let sInStr = false;
+  let sEsc = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (sInStr) {
+      if (sEsc) sEsc = false;
+      else if (ch === '\\') sEsc = true;
+      else if (ch === '"') sInStr = false;
+      continue;
+    }
+    if (ch === '"') sInStr = true;
+    else if (ch === '{') finalStack.push('}');
+    else if (ch === '[') finalStack.push(']');
+    else if ((ch === '}' || ch === ']') && finalStack[finalStack.length - 1] === ch) {
+      finalStack.pop();
+    }
+  }
+
+  const repaired = trimmed + finalStack.reverse().join('');
+  try {
+    const parsed = JSON.parse(repaired);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return repaired;
+    }
+  } catch {
+    // fall through
+  }
+  return null;
+}
+
+function extractJsonStringField(raw: string, key: string): string | undefined {
+  const re = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`);
+  const m = re.exec(raw);
+  if (!m?.[1]) return undefined;
+  try {
+    return JSON.parse(`"${m[1]}"`);
+  } catch {
+    return m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"');
+  }
+}
+
 export function parseCognitiveDecision(raw: string, event: EidolonEvent): CognitiveDecision {
-  const trimmed = raw.trim();
+  const trimmed = stripReasoningAndFences(raw);
   const candidates: string[] = [trimmed];
 
   const fence = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
@@ -106,6 +235,11 @@ export function parseCognitiveDecision(raw: string, event: EidolonEvent): Cognit
   const lastBrace = trimmed.lastIndexOf('}');
   if (firstBrace !== -1 && lastBrace > firstBrace) {
     candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+  }
+
+  const repaired = repairTruncatedJson(trimmed);
+  if (repaired) {
+    candidates.push(repaired);
   }
 
   for (const cand of candidates) {
@@ -139,6 +273,17 @@ export function parseCognitiveDecision(raw: string, event: EidolonEvent): Cognit
             ? 'speak'
             : 'silent';
 
+      const rawMsg = typeof obj.message === 'string' ? obj.message.trim() : undefined;
+      const safeMsg = rawMsg && !looksLikeJsonPayload(rawMsg) ? rawMsg : undefined;
+      const resolvedAction =
+        action === 'tool_call' && parsedToolCalls.length === 0
+          ? safeMsg
+            ? 'speak'
+            : 'silent'
+          : action === 'speak' && !safeMsg
+            ? 'silent'
+            : action;
+
       return {
         reflection:
           typeof obj.reflection === 'string' && obj.reflection.trim()
@@ -153,9 +298,9 @@ export function parseCognitiveDecision(raw: string, event: EidolonEvent): Cognit
         openQuestions: Array.isArray(obj.openQuestions)
           ? obj.openQuestions.filter((q): q is string => typeof q === 'string' && !!q.trim()).slice(0, 5)
           : undefined,
-        action: action === 'tool_call' && parsedToolCalls.length === 0 ? 'silent' : action,
+        action: resolvedAction,
         toolCalls: parsedToolCalls.length ? parsedToolCalls : undefined,
-        message: typeof obj.message === 'string' ? obj.message.trim() : undefined,
+        message: safeMsg,
         avatarCue:
           obj.avatarCue && typeof obj.avatarCue === 'object' && !Array.isArray(obj.avatarCue)
             ? (obj.avatarCue as CognitiveDecision['avatarCue'])
@@ -183,6 +328,32 @@ export function parseCognitiveDecision(raw: string, event: EidolonEvent): Cognit
     } catch {
       // try next candidate
     }
+  }
+
+  // HARD GUARD: Never leak raw/truncated JSON into user chat bubbles!
+  if (looksLikeJsonPayload(trimmed)) {
+    const extractedMessage = extractJsonStringField(trimmed, 'message')?.trim();
+    const extractedReflection = extractJsonStringField(trimmed, 'reflection')?.trim();
+    if (extractedMessage && !looksLikeJsonPayload(extractedMessage)) {
+      return {
+        reflection: extractedReflection || '模型回复发生截断，已安全提取自然语言回复。',
+        action: 'speak',
+        message: extractedMessage,
+        memoryWrites: [],
+        goalUpdates: [],
+        nextWakeupSeconds: 1800,
+        nextWakeupReason: '等待后续聊天',
+      };
+    }
+    return {
+      reflection: extractedReflection || '模型输出在传输中截断，已自动静默拦截原始 JSON。',
+      action: 'silent',
+      message: '',
+      memoryWrites: [],
+      goalUpdates: [],
+      nextWakeupSeconds: 1200,
+      nextWakeupReason: '已拦截不完整输出，等待继续交流',
+    };
   }
 
   if (event.kind === 'user_message') {
@@ -487,19 +658,48 @@ export class MultiProviderLlm implements LlmAdapter {
     }
 
     const model = buildLanguageModel(spec);
+    const maxOutputTokens = Math.max(4096, spec.maxTokens || 4096);
     const result = await generateText({
       model,
       system: bundle.system,
       prompt: bundle.user,
       temperature: spec.temperature,
-      maxOutputTokens: spec.maxTokens || 1600,
+      maxOutputTokens,
     });
 
     const rawText = result.text ?? '';
+    let decision = parseCognitiveDecision(rawText, event);
+    let tokensIn = result.usage?.inputTokens ?? approxTokens(bundle.system + bundle.user);
+    let tokensOut = result.usage?.outputTokens ?? approxTokens(rawText);
+
+    // If a user message got truncated into unusable broken JSON without a message or tool call, do one concise recovery retry
+    if (
+      event.kind === 'user_message' &&
+      !decision.message &&
+      (!decision.toolCalls || decision.toolCalls.length === 0) &&
+      looksLikeJsonPayload(rawText)
+    ) {
+      const retry = await generateText({
+        model,
+        system:
+          '请根据上一轮对话，直接输出一个简短完整的 JSON 对象：{"reflection":"一句话想法","action":"speak","message":"给用户的自然中文回复"}。不要写长篇大论，确保 JSON 闭合完整。',
+        prompt: `用户刚刚说：${event.text}\n你刚才未写完的草稿片段：${rawText.slice(0, 600)}`,
+        temperature: spec.temperature,
+        maxOutputTokens: 1024,
+      });
+      const retryText = retry.text ?? '';
+      const retried = parseCognitiveDecision(retryText, event);
+      tokensIn += retry.usage?.inputTokens ?? approxTokens(rawText.slice(0, 600));
+      tokensOut += retry.usage?.outputTokens ?? approxTokens(retryText);
+      if (retried.message || retried.toolCalls?.length) {
+        decision = retried;
+      }
+    }
+
     return {
-      decision: parseCognitiveDecision(rawText, event),
-      tokensIn: result.usage?.inputTokens ?? approxTokens(bundle.system + bundle.user),
-      tokensOut: result.usage?.outputTokens ?? approxTokens(rawText),
+      decision,
+      tokensIn,
+      tokensOut,
       rawText,
     };
   }

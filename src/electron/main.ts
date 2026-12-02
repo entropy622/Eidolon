@@ -25,6 +25,7 @@ import { DefaultOrganRegistry } from '../organs/types.ts';
 import { createSandboxTools, ensureSandboxRoom } from '../organs/sandbox.ts';
 import { createWorldBrowserTools } from '../organs/world-browser.ts';
 import { OneBotQqClient } from '../organs/qq-onebot.ts';
+import { OfficialQqBotClient } from '../organs/qq-official.ts';
 import { ElectronWorldBrowser } from './world-browser-host.ts';
 import { confinedFile, modelDescriptor, modelFile, readAvatarRegistry } from '../desktop/model-library.ts';
 import { readModelLocations, setModelLocation } from '../desktop/model-locations.ts';
@@ -54,6 +55,7 @@ protocol.registerSchemesAsPrivileged([
 const ledger = new EidolonLedger(join(dataDir, 'eidolon.sqlite3'));
 const organs = new DefaultOrganRegistry();
 const qqClient = new OneBotQqClient();
+const officialQqClient = new OfficialQqBotClient();
 let worldBrowser!: ElectronWorldBrowser;
 
 const runtime = new EidolonRuntime({
@@ -79,14 +81,33 @@ function syncOrgans() {
   if (s.worldBrowserEnabled && worldBrowser) {
     organs.registerAll(createWorldBrowserTools(worldBrowser));
   }
-  qqClient.configure({
-    enabled: s.qqEnabled && !testMode,
-    wsUrl: s.qqWsUrl,
-    accessToken: s.qqAccessToken,
-    allowedTargets: s.qqAllowedTargets,
-  });
-  if (s.qqEnabled) {
-    organs.registerAll(qqClient.createTools());
+  if (s.qqEnabled && s.qqMode === 'official') {
+    qqClient.configure({ enabled: false, wsUrl: s.qqWsUrl, accessToken: s.qqAccessToken, allowedTargets: s.qqAllowedTargets });
+    officialQqClient.configure({
+      enabled: !testMode,
+      appId: s.qqBotAppId,
+      appSecret: s.qqBotAppSecret,
+      sandbox: s.qqBotSandbox,
+      allowedTargets: s.qqAllowedTargets,
+    });
+    organs.registerAll(officialQqClient.createTools());
+  } else {
+    officialQqClient.configure({
+      enabled: false,
+      appId: s.qqBotAppId,
+      appSecret: s.qqBotAppSecret,
+      sandbox: s.qqBotSandbox,
+      allowedTargets: s.qqAllowedTargets,
+    });
+    qqClient.configure({
+      enabled: s.qqEnabled && !testMode,
+      wsUrl: s.qqWsUrl,
+      accessToken: s.qqAccessToken,
+      allowedTargets: s.qqAllowedTargets,
+    });
+    if (s.qqEnabled) {
+      organs.registerAll(qqClient.createTools());
+    }
   }
 }
 
@@ -136,6 +157,10 @@ function buildAppState() {
   const snap = runtime.getSnapshot();
   const branchId = snap.activeBranchId;
   const qqBridgeExe = join(dataDir, 'qq-bridge', 'LuckyLillia', 'LuckyLillia.exe');
+  const s = ledger.getSettings();
+  const isOfficialQq = s.qqMode === 'official';
+  const qqStatus = isOfficialQq ? officialQqClient.getStatus() : qqClient.getStatus();
+  const qqRecent = isOfficialQq ? officialQqClient.getRecentMessages(15) : qqClient.getRecentMessages(15);
   return {
     snapshot: snap,
     messages: ledger.listChatMessages(branchId, 120),
@@ -148,8 +173,8 @@ function buildAppState() {
     world: {
       sandboxRoot: resolveSandboxRoot(),
       browser: worldBrowser ? worldBrowser.getState() : { open: false, visible: false, url: '', title: '' },
-      qq: qqClient.getStatus(),
-      qqRecent: qqClient.getRecentMessages(15),
+      qq: qqStatus,
+      qqRecent,
       qqBridgeInstalled: existsSync(qqBridgeExe),
       qqBridgeExe,
       tools: organs.listTools().map((t) => ({ name: t.name, organ: t.organ, description: t.description })),
@@ -391,11 +416,29 @@ qqClient.on('status', () => publishState());
 qqClient.on('message', (item) => {
   publishState();
   const s = ledger.getSettings();
-  if (s.qqEnabled && s.qqAutoWakeOnMessage && !quitting) {
+  if (s.qqEnabled && s.qqMode === 'onebot' && s.qqAutoWakeOnMessage && !quitting) {
     const label = item.messageType === 'group' ? `QQ群(${item.groupId})` : 'QQ私聊';
     void runtime.injectExternalSignal(
       `[QQ 实时消息] ${label} ${item.senderName}(${item.userId}): ${item.text}`,
       { source: 'qq', ...item },
+    );
+  }
+});
+
+officialQqClient.on('status', () => publishState());
+officialQqClient.on('message', (item) => {
+  publishState();
+  const s = ledger.getSettings();
+  if (s.qqEnabled && s.qqMode === 'official' && s.qqAutoWakeOnMessage && !quitting) {
+    const label =
+      item.messageType === 'group'
+        ? `QQ群(group_id=${item.groupId})`
+        : item.messageType === 'channel'
+          ? `QQ频道(group_id=${item.channelId})`
+          : `QQ私聊(user_id=${item.userId})`;
+    void runtime.injectExternalSignal(
+      `[QQ 官方机器人消息] ${label} ${item.senderName}: ${item.text}`,
+      { source: 'qq-official', ...item },
     );
   }
 });
@@ -574,6 +617,19 @@ ipcMain.handle('eidolon:invoke', async (event, command: string, args: any = {}) 
     if (!testMode) await shell.openPath(exe);
     return exe;
   }
+  if (command === 'detect_public_ip') {
+    try {
+      const res = await fetch('http://myip.ipip.net', { signal: AbortSignal.timeout(6000) });
+      const text = await res.text();
+      const match = /\b(\d{1,3}(?:\.\d{1,3}){3})\b/.exec(text);
+      if (match?.[1]) return { ip: match[1], raw: text.trim() };
+    } catch {
+      // fallback below
+    }
+    const res2 = await fetch('https://api.ipify.org?format=json', { signal: AbortSignal.timeout(6000) });
+    const data = (await res2.json()) as { ip?: string };
+    return { ip: data.ip || '', raw: data.ip || '' };
+  }
   if (command === 'switch_branch') {
     const snap = runtime.switchBranch(String(args.branchId));
     uiState.avatarState = ledger.getAvatarState(snap.activeBranchId);
@@ -725,6 +781,7 @@ async function quit() {
   gazeTimer = undefined;
   globalShortcut.unregisterAll();
   qqClient.disconnect();
+  officialQqClient.disconnect();
   worldBrowser?.destroy();
   runtime.stop();
   stopping = (async () => {

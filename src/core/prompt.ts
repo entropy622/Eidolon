@@ -30,6 +30,7 @@ export function buildCognitivePrompt(params: {
   avatarCatalog?: AvatarCatalog | null;
   tools?: ToolDefinition[];
   workingObservations?: Array<{ record: ToolCallRecord; fullOutput: string }>;
+  interjectedUserMessages?: Array<{ text: string; wallClockMs: number }>;
 }): CognitivePromptBundle {
   const {
     ledger,
@@ -40,6 +41,7 @@ export function buildCognitivePrompt(params: {
     avatarCatalog,
     tools = [],
     workingObservations = [],
+    interjectedUserMessages = [],
   } = params;
   const projection = ledger.buildModelStateProjection(branchId);
 
@@ -116,7 +118,7 @@ export function buildCognitivePrompt(params: {
       : '  "nextWakeupSeconds": null,',
     '  "nextWakeupReason": "为什么选择这个休眠间隔"',
     '}',
-    '注意：当你需要先获取实时外部信息时，使用 action="tool_call" 并填写 toolCalls；收到结果后再决定继续调用工具还是结束本轮。',
+    '注意：当你需要先获取实时外部信息时，使用 action="tool_call" 并填写 toolCalls；收到结果后再决定继续调用工具还是结束本轮。如果在探索途中看到 interjectedUserMessages，说明用户刚刚在你探索时又插话发了新消息，你可以自然接上用户的插话并调整探索或直接回复！请确保输出是完整合法的 JSON。',
   ].join('\n');
 
   const elapsedSinceLastTick =
@@ -155,6 +157,13 @@ export function buildCognitivePrompt(params: {
       args: w.record.args,
       ok: w.record.ok,
       output: w.fullOutput,
+    }));
+  }
+
+  if (interjectedUserMessages.length > 0) {
+    payloadObj.interjectedUserMessages = interjectedUserMessages.map((m) => ({
+      text: m.text,
+      wallClockIso: new Date(m.wallClockMs).toISOString(),
     }));
   }
 

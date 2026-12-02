@@ -49,6 +49,7 @@ export class EidolonRuntime extends EventEmitter {
   private busy = false;
   private abortRequested = false;
   private liveToolStatus = '';
+  private pendingInterjections: Array<{ text: string; wallClockMs: number }> = [];
   private queue: Array<{
     event: EidolonEvent;
     resolve: (record: TransitionRecord | null) => void;
@@ -177,6 +178,26 @@ export class EidolonRuntime extends EventEmitter {
   sendUserMessage(text: string, wallClockMs = this.clock()): Promise<TransitionRecord | null> {
     const trimmed = text.trim();
     if (!trimmed) return Promise.resolve(null);
+
+    // Mid-cycle interjection: immediately show the user's bubble and feed it into the live loop!
+    if (this.busy) {
+      const branchId = this.activeBranchId;
+      const headTick = this.ledger.listTransitions(branchId, 1).at(-1)?.tickSeq ?? 0;
+      const userMsg = this.ledger.addChatMessage({
+        branchId,
+        tickSeq: headTick + 1,
+        role: 'user',
+        text: trimmed,
+        proactive: false,
+        createdAtMs: wallClockMs,
+      });
+      this.emit('chat_message', userMsg);
+      this.pendingInterjections.push({ text: trimmed, wallClockMs });
+      this.liveToolStatus = '收到你的插话，本步完成后立刻回应…';
+      this.emitSnapshot();
+      return Promise.resolve(null);
+    }
+
     return this.enqueueEvent({
       id: randomUUID(),
       kind: 'user_message',
@@ -244,7 +265,18 @@ export class EidolonRuntime extends EventEmitter {
       this.phase = this.stopped ? 'paused' : 'sleeping';
       this.emitPhaseCue(this.phase);
       this.emitSnapshot();
-      if (!this.stopped && this.queue.length > 0) {
+      if (!this.stopped && this.pendingInterjections.length > 0) {
+        const trailing = this.pendingInterjections.splice(0);
+        const combined = trailing.map((m) => m.text).join('\n');
+        const lastMs = trailing.at(-1)?.wallClockMs ?? this.clock();
+        void this.enqueueEvent({
+          id: randomUUID(),
+          kind: 'user_message',
+          text: combined,
+          metadata: { alreadyPersistedChat: true },
+          wallClockMs: lastMs,
+        });
+      } else if (!this.stopped && this.queue.length > 0) {
         void this.drainQueue();
       }
     }
@@ -300,7 +332,7 @@ export class EidolonRuntime extends EventEmitter {
 
     const currentHead = this.ledger.listTransitions(branchId, 1).at(-1);
     const nextTickSeq = (currentHead?.tickSeq ?? 0) + 1;
-    if (event.kind === 'user_message') {
+    if (event.kind === 'user_message' && !event.metadata?.alreadyPersistedChat) {
       const userMsg = this.ledger.addChatMessage({
         branchId,
         tickSeq: nextTickSeq,
@@ -314,6 +346,7 @@ export class EidolonRuntime extends EventEmitter {
 
     const availableTools = this.organs?.listTools() ?? [];
     const workingObservations: Array<{ record: ToolCallRecord; fullOutput: string }> = [];
+    const interjectedUserMessages: Array<{ text: string; wallClockMs: number }> = [];
     const toolTrace: ToolCallRecord[] = [];
     let totalTokensIn = 0;
     let totalTokensOut = 0;
@@ -322,8 +355,29 @@ export class EidolonRuntime extends EventEmitter {
     let identicalRepeatCount = 0;
     let decision!: CognitiveDecision;
 
-    // Unbounded curiosity loop when maxToolStepsPerTick === 0; respects user abort & identical-loop breaker
+    const flushInterjections = () => {
+      if (this.pendingInterjections.length === 0) return;
+      const incoming = this.pendingInterjections.splice(0);
+      for (const m of incoming) {
+        interjectedUserMessages.push(m);
+        workingObservations.push({
+          record: {
+            step: ++step,
+            tool: 'user_interjection',
+            organ: 'unknown',
+            args: {},
+            resultPreview: `用户插话：${m.text.slice(0, 260)}`,
+            ok: true,
+            durationMs: 0,
+          },
+          fullOutput: `【用户刚刚在你探索途中发来新消息】：${m.text}`,
+        });
+      }
+    };
+
+    // Unbounded curiosity loop when maxToolStepsPerTick === 0; respects user abort, live interjections & identical-loop breaker
     while (true) {
+      flushInterjections();
       const bundle = buildCognitivePrompt({
         ledger: this.ledger,
         branchId,
@@ -333,6 +387,7 @@ export class EidolonRuntime extends EventEmitter {
         avatarCatalog: this.avatarCatalog,
         tools: availableTools,
         workingObservations,
+        interjectedUserMessages,
       });
 
       const response = await this.llm.invoke(spec, bundle, event);
@@ -340,9 +395,15 @@ export class EidolonRuntime extends EventEmitter {
       totalTokensOut += response.tokensOut;
       decision = { ...response.decision };
 
+      // If user interjected while the model was generating a silent/final response, give the model one more turn to see it!
+      if (decision.action !== 'tool_call' && this.pendingInterjections.length > 0 && !this.abortRequested) {
+        flushInterjections();
+        continue;
+      }
+
       if (decision.action !== 'tool_call' || !decision.toolCalls?.length || !this.organs) {
         if (decision.action === 'tool_call') {
-          decision.action = event.kind === 'user_message' ? 'speak' : 'silent';
+          decision.action = event.kind === 'user_message' || interjectedUserMessages.length > 0 ? 'speak' : 'silent';
         }
         break;
       }
@@ -355,7 +416,7 @@ export class EidolonRuntime extends EventEmitter {
 
       const limit = settings.unrestrictedAutonomy ? settings.maxToolStepsPerTick : settings.maxToolStepsPerTick || 8;
       if (limit > 0 && step >= limit) {
-        decision.action = event.kind === 'user_message' ? 'speak' : 'silent';
+        decision.action = event.kind === 'user_message' || interjectedUserMessages.length > 0 ? 'speak' : 'silent';
         decision.suppressedReason = `已达到配置的本轮探索步数上限 (${limit})`;
         break;
       }
@@ -377,7 +438,7 @@ export class EidolonRuntime extends EventEmitter {
             fullOutput: '你刚刚连续多次发起了完全相同的工具调用，请结合已有结果继续换个方向或结束本轮。',
           });
           if (identicalRepeatCount >= 3) {
-            decision.action = event.kind === 'user_message' ? 'speak' : 'silent';
+            decision.action = event.kind === 'user_message' || interjectedUserMessages.length > 0 ? 'speak' : 'silent';
             break;
           }
           continue;
@@ -410,6 +471,11 @@ export class EidolonRuntime extends EventEmitter {
         toolTrace.push(rec);
         workingObservations.push({ record: rec, fullOutput: exec.output });
         this.emit('tool_activity', { step, tool: req.tool, status: 'done', record: rec });
+        // If user interjected mid-batch, stop remaining queued tools in this batch so she can immediately read the user's message!
+        if (this.pendingInterjections.length > 0) {
+          flushInterjections();
+          break;
+        }
       }
 
       if (this.abortRequested) {
@@ -423,8 +489,9 @@ export class EidolonRuntime extends EventEmitter {
       decision.toolTrace = toolTrace;
     }
 
-    // Apply mode & safety gates on proactive speech (skipped in unrestrictedAutonomy)
-    if (decision.action === 'speak' && event.kind !== 'user_message' && event.kind !== 'manual_wake') {
+    // Apply mode & safety gates on proactive speech (skipped in unrestrictedAutonomy or when user interjected)
+    const hasUserTurn = event.kind === 'user_message' || event.kind === 'manual_wake' || interjectedUserMessages.length > 0;
+    if (decision.action === 'speak' && !hasUserTurn) {
       const blockReason = this.isProactiveSpeakAllowed(settings, event.wallClockMs, metabolic.proactiveSpeaksToday);
       if (blockReason) {
         decision.action = 'silent';
