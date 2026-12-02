@@ -45,7 +45,6 @@ const EXTERNAL_BLOCKED_TOOLS = new Set([
   'sandbox_exec',
   'sandbox_download_file',
   'sandbox_import_local_file',
-  'qq_download_file',
   'memory_forget',
   'browser_click',
   'browser_type',

@@ -12,7 +12,7 @@ import {
   nativeImage,
   dialog,
 } from 'electron';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { EidolonLedger } from '../core/ledger.ts';
@@ -111,6 +111,15 @@ const runtime = new EidolonRuntime({
       },
       sandbox: {
         enabled: s.sandboxEnabled,
+        books: (() => {
+          try {
+            const bDir = join(resolveSandboxRoot(), 'books');
+            if (!existsSync(bDir)) return [];
+            return readdirSync(bDir).slice(0, 12);
+          } catch {
+            return [];
+          }
+        })(),
       },
     };
   },
