@@ -1,0 +1,34 @@
+{
+  "name": "eidolon",
+  "version": "0.1.0",
+  "description": "Eidolon — Persistent Self-Directed Cognitive Runtime & Live2D Desktop Embodiment (S_{t+1} = F_theta(S_t, E_t))",
+  "private": true,
+  "type": "module",
+  "main": "build/electron/main.cjs",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "node scripts/start.mjs",
+    "dev": "node scripts/start.mjs --build",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.renderer.json",
+    "test": "node --test tests/*.test.mjs",
+    "exp:benchmark": "node scripts/run-experiments.mjs benchmark",
+    "exp:identity": "node scripts/run-experiments.mjs identity"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "electron": "45.3.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3"
+  },
+  "author": "entropy622",
+  "license": "MIT"
+}

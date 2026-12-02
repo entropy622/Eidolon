@@ -1,0 +1,477 @@
+import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import type {
+  AvatarCatalog,
+  BranchInfo,
+  ChatMessage,
+  CognitivePhase,
+  Cue,
+  EidolonEvent,
+  EidolonSettings,
+  ModelSpec,
+  RuntimeSnapshot,
+  SelfModel,
+  TransitionRecord,
+} from './types.ts';
+import { DEFAULT_BRANCH_ID, EidolonLedger } from './ledger.ts';
+import { buildCognitivePrompt } from './prompt.ts';
+import { MultiProviderLlm, type LlmAdapter } from './llm.ts';
+import { cognitivePhaseToCue, extractCuesFromText, validateCue } from './cues.ts';
+
+export interface EidolonRuntimeOptions {
+  ledger: EidolonLedger;
+  llm?: LlmAdapter;
+  branchId?: string;
+  enableTimers?: boolean;
+  clock?: () => number;
+}
+
+/**
+ * Eidolon Cognitive Runtime:
+ * Event-driven, interruptible, self-scheduling state machine implementing
+ *   S_{t+1} = F_theta(S_t, E_t)
+ * across 4 experimental modes (reactive / heartbeat / self_scheduling / self_directed),
+ * with voluntary silence, metabolic budgets, periodic sleep consolidation, and Live2D cues.
+ */
+export class EidolonRuntime extends EventEmitter {
+  readonly ledger: EidolonLedger;
+  private llm: LlmAdapter;
+  private activeBranchId: string;
+  private enableTimers: boolean;
+  private clock: () => number;
+
+  private phase: CognitivePhase = 'sleeping';
+  private busy = false;
+  private queue: Array<{
+    event: EidolonEvent;
+    resolve: (record: TransitionRecord | null) => void;
+    reject: (error: Error) => void;
+  }> = [];
+  private wakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private nextWakeupAtMs: number | null = null;
+  private nextWakeupReason = '';
+  private avatarCatalog: AvatarCatalog | null = null;
+  private stopped = false;
+
+  constructor(options: EidolonRuntimeOptions) {
+    super();
+    this.ledger = options.ledger;
+    this.llm = options.llm ?? new MultiProviderLlm();
+    this.activeBranchId = options.branchId ?? DEFAULT_BRANCH_ID;
+    this.enableTimers = options.enableTimers ?? true;
+    this.clock = options.clock ?? (() => Date.now());
+  }
+
+  start(): void {
+    this.stopped = false;
+    this.scheduleNextFromPolicy();
+    this.emitSnapshot();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.clearTimer();
+    this.phase = 'paused';
+    this.emitSnapshot();
+  }
+
+  getBranchId(): string {
+    return this.activeBranchId;
+  }
+
+  setAvatarCatalog(catalog: AvatarCatalog | null): void {
+    this.avatarCatalog = catalog;
+  }
+
+  getModelSpec(settings = this.ledger.getSettings()): ModelSpec {
+    return {
+      provider: settings.provider,
+      model: settings.model,
+      baseUrl: settings.baseUrl,
+      apiKey: settings.apiKey,
+      temperature: settings.temperature,
+      maxTokens: settings.maxTokens,
+    };
+  }
+
+  getSnapshot(): RuntimeSnapshot {
+    const now = this.clock();
+    const settings = this.ledger.getSettings();
+    return {
+      activeBranchId: this.activeBranchId,
+      phase: this.phase,
+      busy: this.busy,
+      nextWakeupAtMs: this.nextWakeupAtMs,
+      nextWakeupReason: this.nextWakeupReason,
+      selfModel: this.ledger.getSelfModel(this.activeBranchId),
+      metabolic: this.ledger.getMetabolicSnapshot(this.activeBranchId, now),
+      chain: this.ledger.verifyChain(this.activeBranchId),
+      branches: this.ledger.listBranches(),
+      settings,
+    };
+  }
+
+  private emitSnapshot(): void {
+    this.emit('state_changed', this.getSnapshot());
+  }
+
+  private emitPhaseCue(phase: CognitivePhase): void {
+    const cue = cognitivePhaseToCue(phase, this.avatarCatalog);
+    if (cue) this.emit('avatar_cue', { cue, source: 'status' });
+  }
+
+  switchBranch(branchId: string): RuntimeSnapshot {
+    const branches = this.ledger.listBranches();
+    if (!branches.some((b) => b.id === branchId)) {
+      throw new Error(`分支不存在：${branchId}`);
+    }
+    this.activeBranchId = branchId;
+    this.scheduleNextFromPolicy();
+    const snap = this.getSnapshot();
+    this.emitSnapshot();
+    return snap;
+  }
+
+  forkActiveBranch(
+    name: string,
+    options: { upToTick?: number; asInjectedClone?: boolean } = {},
+  ): BranchInfo {
+    const created = this.ledger.forkBranch(this.activeBranchId, name, {
+      ...options,
+      nowMs: this.clock(),
+    });
+    this.emitSnapshot();
+    return created;
+  }
+
+  updateSettings(patch: Partial<EidolonSettings>): EidolonSettings {
+    const updated = this.ledger.updateSettings(patch);
+    this.scheduleNextFromPolicy();
+    this.emitSnapshot();
+    return updated;
+  }
+
+  sendUserMessage(text: string, wallClockMs = this.clock()): Promise<TransitionRecord | null> {
+    const trimmed = text.trim();
+    if (!trimmed) return Promise.resolve(null);
+    return this.enqueueEvent({
+      id: randomUUID(),
+      kind: 'user_message',
+      text: trimmed,
+      wallClockMs,
+    });
+  }
+
+  injectExternalSignal(
+    text: string,
+    metadata?: Record<string, unknown>,
+    wallClockMs = this.clock(),
+  ): Promise<TransitionRecord | null> {
+    return this.enqueueEvent({
+      id: randomUUID(),
+      kind: 'external_signal',
+      text: text.trim(),
+      metadata,
+      wallClockMs,
+    });
+  }
+
+  triggerWakeup(
+    kind: 'manual_wake' | 'self_wakeup' | 'heartbeat' | 'consolidation_tick' = 'manual_wake',
+    reason = '手动触发认知唤醒',
+    wallClockMs = this.clock(),
+  ): Promise<TransitionRecord | null> {
+    return this.enqueueEvent({
+      id: randomUUID(),
+      kind,
+      text: reason,
+      wallClockMs,
+    });
+  }
+
+  enqueueEvent(event: EidolonEvent): Promise<TransitionRecord | null> {
+    // Interrupt pending sleep timer immediately when an exogenous event arrives
+    if (event.kind === 'user_message' || event.kind === 'external_signal' || event.kind === 'manual_wake') {
+      this.clearTimer();
+    }
+    return new Promise((resolve, reject) => {
+      this.queue.push({ event, resolve, reject });
+      void this.drainQueue();
+    });
+  }
+
+  private async drainQueue(): Promise<void> {
+    if (this.busy || this.stopped) return;
+    const item = this.queue.shift();
+    if (!item) return;
+
+    this.busy = true;
+    try {
+      const record = await this.executeTransition(item.event);
+      item.resolve(record);
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.emit('error', error);
+      item.reject(error);
+    } finally {
+      this.busy = false;
+      this.phase = this.stopped ? 'paused' : 'sleeping';
+      this.emitPhaseCue(this.phase);
+      this.emitSnapshot();
+      if (!this.stopped && this.queue.length > 0) {
+        void this.drainQueue();
+      }
+    }
+  }
+
+  private isProactiveSpeakAllowed(settings: EidolonSettings, wallClockMs: number, speaksToday: number): string | null {
+    if (settings.dnd) return '当前处于勿扰模式，主动发言降级为静默';
+    if (speaksToday >= settings.maxDailyProactiveSpeaks) {
+      return `已达每日主动发言上限 (${settings.maxDailyProactiveSpeaks})，降级为静默`;
+    }
+    const hour = new Date(wallClockMs).getHours();
+    if (hour < settings.activeStartHour || hour >= settings.activeEndHour) {
+      return `当前不在活跃时段 (${settings.activeStartHour}:00-${settings.activeEndHour}:00)，降级为静默`;
+    }
+    return null;
+  }
+
+  private async executeTransition(event: EidolonEvent): Promise<TransitionRecord | null> {
+    const branchId = this.activeBranchId;
+    const settings = this.ledger.getSettings();
+    const spec = this.getModelSpec(settings);
+    const metabolic = this.ledger.getMetabolicSnapshot(branchId, event.wallClockMs);
+
+    // Enforce Reactive mode: ignore autonomous wakeups (except explicit manual_wake)
+    if (settings.mode === 'reactive' && (event.kind === 'self_wakeup' || event.kind === 'heartbeat' || event.kind === 'consolidation_tick')) {
+      return null;
+    }
+
+    // Enforce daily metabolic budget for non-user autonomous events
+    if (event.kind !== 'user_message' && event.kind !== 'manual_wake' && metabolic.tokensRemaining <= 0) {
+      this.nextWakeupAtMs = null;
+      this.nextWakeupReason = '今日 Token 代谢预算已耗尽，等待次日重置或用户唤醒';
+      this.emitSnapshot();
+      return null;
+    }
+
+    this.phase =
+      event.kind === 'consolidation_tick'
+        ? 'consolidating'
+        : event.kind === 'external_signal'
+          ? 'exploring'
+          : 'pondering';
+    this.emitPhaseCue(this.phase);
+    this.emitSnapshot();
+
+    // Record incoming user message immediately for UI responsiveness
+    const currentHead = this.ledger.listTransitions(branchId, 1).at(-1);
+    const nextTickSeq = (currentHead?.tickSeq ?? 0) + 1;
+    if (event.kind === 'user_message') {
+      const userMsg = this.ledger.addChatMessage({
+        branchId,
+        tickSeq: nextTickSeq,
+        role: 'user',
+        text: event.text,
+        proactive: false,
+        createdAtMs: event.wallClockMs,
+      });
+      this.emit('chat_message', userMsg);
+    }
+
+    const bundle = buildCognitivePrompt({
+      ledger: this.ledger,
+      branchId,
+      event,
+      settings,
+      metabolic,
+      avatarCatalog: this.avatarCatalog,
+    });
+
+    const response = await this.llm.invoke(spec, bundle, event);
+    const decision = { ...response.decision };
+
+    // Apply mode & safety gates on proactive speech
+    if (decision.action === 'speak' && event.kind !== 'user_message' && event.kind !== 'manual_wake') {
+      const blockReason = this.isProactiveSpeakAllowed(settings, event.wallClockMs, metabolic.proactiveSpeaksToday);
+      if (blockReason) {
+        decision.action = 'silent';
+        decision.suppressedReason = blockReason;
+        decision.message = '';
+      }
+    }
+
+    // Extract inline [[eidolon:...]] / [[peko:...]] cues from spoken message
+    const collectedCues: Cue[] = [];
+    if (decision.avatarCue) collectedCues.push(decision.avatarCue);
+    let cleanSpokenText = (decision.message ?? '').trim();
+    if (decision.action === 'speak' && cleanSpokenText) {
+      const extracted = extractCuesFromText(cleanSpokenText);
+      cleanSpokenText = extracted.displayText;
+      collectedCues.push(...extracted.cues);
+      decision.message = cleanSpokenText;
+    }
+
+    // Compute updated SelfModel S_{t+1}
+    const prevSelf = this.ledger.getSelfModel(branchId);
+    const nextEnergy = Math.max(
+      0.05,
+      Math.min(1, Number((prevSelf.energy + (decision.energyDelta ?? -0.02)).toFixed(3))),
+    );
+    const nextSelf: SelfModel = {
+      mood: decision.mood ?? prevSelf.mood,
+      energy: nextEnergy,
+      focus: decision.focus ?? prevSelf.focus,
+      phase: decision.action === 'speak' ? 'speaking' : decision.action === 'consolidate' ? 'consolidating' : 'sleeping',
+      openQuestions:
+        decision.openQuestions && decision.openQuestions.length
+          ? decision.openQuestions.slice(0, 5)
+          : prevSelf.openQuestions,
+    };
+
+    // Determine effective next wakeup delay based on mode
+    let effectiveWakeupSec: number | null = null;
+    if (settings.mode === 'heartbeat') {
+      effectiveWakeupSec = settings.heartbeatSeconds;
+      decision.nextWakeupSeconds = effectiveWakeupSec;
+      decision.nextWakeupReason = `固定心跳周期 (${effectiveWakeupSec}s)`;
+    } else if (settings.mode === 'self_scheduling' || settings.mode === 'self_directed') {
+      const requested = decision.nextWakeupSeconds ?? settings.heartbeatSeconds;
+      // Metabolic adaptive backoff when remaining budget < 20%
+      const budgetRatio = metabolic.tokensRemaining / Math.max(1, settings.dailyTokenBudget);
+      const scale = budgetRatio < 0.2 ? 2 : 1;
+      effectiveWakeupSec = Math.max(
+        settings.minWakeupSeconds,
+        Math.min(settings.maxWakeupSeconds, Math.round(requested * scale)),
+      );
+      decision.nextWakeupSeconds = effectiveWakeupSec;
+    } else {
+      decision.nextWakeupSeconds = undefined;
+    }
+
+    // Apply memory & goal writes (gated by mode)
+    if (decision.memoryWrites?.length) {
+      for (const mw of decision.memoryWrites) {
+        this.ledger.addMemory(branchId, mw, nextTickSeq, 'causal', false, event.wallClockMs);
+      }
+    }
+    if (settings.mode === 'self_directed' && decision.goalUpdates?.length) {
+      this.ledger.applyGoalUpdates(
+        branchId,
+        decision.goalUpdates,
+        nextTickSeq,
+        settings.maxActiveGoals,
+        event.wallClockMs,
+      );
+    }
+    if (
+      decision.action === 'consolidate' ||
+      event.kind === 'consolidation_tick' ||
+      (settings.mode === 'self_directed' &&
+        settings.consolidationIntervalTicks > 0 &&
+        nextTickSeq % settings.consolidationIntervalTicks === 0)
+    ) {
+      this.ledger.consolidateMemories(branchId, nextTickSeq, event.wallClockMs);
+    }
+
+    const actualElapsedMs =
+      currentHead === undefined ? null : Math.max(0, event.wallClockMs - currentHead.wallClockMs);
+    const declaredWakeupMs =
+      currentHead?.decision.nextWakeupSeconds !== undefined
+        ? currentHead.decision.nextWakeupSeconds * 1000
+        : null;
+
+    const record = this.ledger.appendTransition({
+      branchId,
+      wallClockMs: event.wallClockMs,
+      declaredWakeupMs,
+      actualElapsedMs,
+      origin: 'causal',
+      provider: spec.provider,
+      model: spec.model,
+      event,
+      decision,
+      selfModelSnapshot: nextSelf,
+      tokensIn: response.tokensIn,
+      tokensOut: response.tokensOut,
+    });
+
+    this.emit('transition', record);
+
+    if (decision.action === 'speak' && cleanSpokenText) {
+      this.phase = 'speaking';
+      const assistantMsg: ChatMessage = this.ledger.addChatMessage({
+        branchId,
+        tickSeq: record.tickSeq,
+        role: 'assistant',
+        text: cleanSpokenText,
+        proactive: event.kind !== 'user_message',
+        provider: spec.provider,
+        model: spec.model,
+        createdAtMs: event.wallClockMs,
+      });
+      this.emit('chat_message', assistantMsg);
+      for (const rawCue of collectedCues) {
+        try {
+          const valid = validateCue(rawCue, this.avatarCatalog);
+          this.emit('avatar_cue', { cue: valid, source: 'assistant' });
+        } catch {
+          // ignore invalid cue fields from model
+        }
+      }
+    }
+
+    // Schedule next autonomous wakeup
+    this.scheduleNext(effectiveWakeupSec, decision.nextWakeupReason ?? '', event.wallClockMs);
+    return record;
+  }
+
+  private clearTimer(): void {
+    if (this.wakeTimer) {
+      clearTimeout(this.wakeTimer);
+      this.wakeTimer = null;
+    }
+    this.nextWakeupAtMs = null;
+  }
+
+  private scheduleNextFromPolicy(): void {
+    const settings = this.ledger.getSettings();
+    if (!settings.autonomousEnabled || settings.mode === 'reactive') {
+      this.clearTimer();
+      this.nextWakeupReason = settings.mode === 'reactive' ? 'Reactive 模式仅响应用户输入' : '自主运行已暂停';
+      return;
+    }
+    const head = this.ledger.listTransitions(this.activeBranchId, 1).at(-1);
+    const sec =
+      settings.mode === 'heartbeat'
+        ? settings.heartbeatSeconds
+        : head?.decision.nextWakeupSeconds ?? settings.heartbeatSeconds;
+    const clamped = Math.max(settings.minWakeupSeconds, Math.min(settings.maxWakeupSeconds, sec));
+    this.scheduleNext(
+      clamped,
+      head?.decision.nextWakeupReason ?? (settings.mode === 'heartbeat' ? '固定心跳周期' : '等待下一次自主认知唤醒'),
+      this.clock(),
+    );
+  }
+
+  private scheduleNext(delaySeconds: number | null, reason: string, baseMs: number): void {
+    this.clearTimer();
+    const settings = this.ledger.getSettings();
+    if (this.stopped || !settings.autonomousEnabled || settings.mode === 'reactive' || delaySeconds === null) {
+      this.nextWakeupReason = reason || (settings.mode === 'reactive' ? 'Reactive 模式' : '已暂停');
+      return;
+    }
+    const delayMs = Math.max(1000, delaySeconds * 1000);
+    this.nextWakeupAtMs = baseMs + delayMs;
+    this.nextWakeupReason = reason;
+
+    if (!this.enableTimers) return;
+    const kind = settings.mode === 'heartbeat' ? 'heartbeat' : 'self_wakeup';
+    this.wakeTimer = setTimeout(() => {
+      this.wakeTimer = null;
+      if (this.stopped) return;
+      void this.triggerWakeup(kind, reason || '计划唤醒时间到达');
+    }, delayMs);
+    this.wakeTimer.unref?.();
+  }
+}

@@ -1,0 +1,735 @@
+import {
+  app,
+  BrowserWindow,
+  Tray,
+  Menu,
+  globalShortcut,
+  ipcMain,
+  protocol,
+  screen,
+  shell,
+  Notification,
+  nativeImage,
+  dialog,
+} from 'electron';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { EidolonLedger } from '../core/ledger.ts';
+import { EidolonRuntime } from '../core/runtime.ts';
+import { validateCue } from '../core/cues.ts';
+import type { AvatarCatalog, Cue, EidolonSettings } from '../core/types.ts';
+import { confinedFile, modelDescriptor, modelFile, readAvatarRegistry } from '../desktop/model-library.ts';
+import { readModelLocations, setModelLocation } from '../desktop/model-locations.ts';
+import { constrainPet, petSize, PetWheelZoom, recoverPet, restorePet, zoomPet } from '../desktop/pet-geometry.ts';
+import { portraitIcon } from '../desktop/portrait-icon.ts';
+import { runFourGroupBenchmark } from '../experiments/runner.ts';
+import { runIdentityProbeExperiment } from '../experiments/identity-probe.ts';
+
+const testMode = process.argv.includes('--eidolon-test');
+const root = resolve(process.env.EIDOLON_ROOT || resolve(__dirname, '../..'));
+const built = join(root, 'build');
+const dataDir = resolve(process.env.EIDOLON_HOME || join(homedir(), '.eidolon'));
+mkdirSync(dataDir, { recursive: true });
+
+if (process.env.EIDOLON_USER_DATA) app.setPath('userData', process.env.EIDOLON_USER_DATA);
+app.setName('Eidolon');
+if (process.platform === 'win32') app.setAppUserModelId('com.entropy622.eidolon');
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'eidolon-app',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+  },
+]);
+
+const ledger = new EidolonLedger(join(dataDir, 'eidolon.sqlite3'));
+const runtime = new EidolonRuntime({
+  ledger,
+  enableTimers: !testMode,
+});
+
+const geometryKeys = ['petX', 'petY', 'petWidth', 'petHeight', 'petScale', 'petMonitor', 'petDpi'] as const;
+const wheelZoom = new PetWheelZoom();
+
+const uiState: {
+  catalog: AvatarCatalog;
+  avatarState: { layers: Record<string, boolean> };
+  avatarError: string;
+  error: string;
+  modelPaths: Record<string, string>;
+  modelFile: string;
+  iconAvatar: string;
+  lastAvatarEvent: { source: string; cue: Cue } | null;
+} = {
+  catalog: { name: '', expressions: [], layers: [], motions: [], parameters: [] },
+  avatarState: { layers: {} },
+  avatarError: '',
+  error: '',
+  modelPaths: readModelLocations(dataDir),
+  modelFile: '',
+  iconAvatar: '',
+  lastAvatarEvent: null,
+};
+
+let chatWin: BrowserWindow;
+let petWin: BrowserWindow;
+let tray: Tray | undefined;
+let quitting = false;
+let stopping: Promise<void> | undefined;
+let activeAvatar = '';
+let petReady = false;
+let refreshPortrait = false;
+let gazeTimer: ReturnType<typeof setInterval> | undefined;
+let petHit = false;
+let petDragging = false;
+let petIgnoring: boolean | undefined;
+
+function sendAll(channel: string, payload: unknown) {
+  for (const w of [chatWin, petWin]) {
+    if (w && !w.isDestroyed()) w.webContents.send(channel, payload);
+  }
+}
+
+function buildAppState() {
+  const snap = runtime.getSnapshot();
+  const branchId = snap.activeBranchId;
+  return {
+    snapshot: snap,
+    messages: ledger.listChatMessages(branchId, 120),
+    transitions: ledger.listTransitions(branchId, 120),
+    memories: ledger.listMemories(branchId),
+    goals: ledger.listGoals(branchId),
+    avatarRegistry: readAvatarRegistry(root).avatars,
+    ...uiState,
+  };
+}
+
+function publishState() {
+  if (!quitting) sendAll('eidolon-state', buildAppState());
+}
+
+function iconPath() {
+  const avatarId = ledger.getSettings().avatar || activeAvatar || 'deepseek';
+  return join(dataDir, 'icons', `${avatarId}-head.png`);
+}
+
+function refreshIcon(regenerate = false) {
+  const file = iconPath();
+  if (!existsSync(file)) return;
+  const icon = nativeImage.createFromPath(file);
+  if (icon.isEmpty()) return;
+  const ico = file.replace(/\.png$/, '.ico');
+  if (regenerate || !existsSync(ico)) {
+    writeFileSync(ico, portraitIcon(icon.resize({ width: 256, height: 256, quality: 'best' }).toPNG()));
+  }
+  if (chatWin && !chatWin.isDestroyed()) chatWin.setIcon(icon);
+  tray?.setImage(icon.resize({ width: 24, height: 24 }));
+  uiState.iconAvatar = ledger.getSettings().avatar || activeAvatar || 'deepseek';
+  sendAll('eidolon-portrait', {});
+}
+
+function showChat() {
+  if (quitting || !chatWin || chatWin.isDestroyed()) return;
+  if (!testMode) {
+    chatWin.show();
+    chatWin.focus();
+  }
+}
+
+function notifyDesktop(body: string) {
+  const s = ledger.getSettings();
+  if (!testMode && !s.dnd && Notification.isSupported()) {
+    const n = new Notification({
+      title: 'Eidolon',
+      body,
+      icon: existsSync(iconPath()) ? iconPath() : undefined,
+    });
+    n.on('click', showChat);
+    n.show();
+  }
+}
+
+function applyCue(value: Cue, source = 'debug') {
+  const cue = validateCue(value, uiState.catalog);
+  if (petReady) uiState.avatarError = '';
+  if (cue.clear) uiState.avatarState.layers = {};
+  for (const [name, on] of Object.entries(cue.layers || {})) {
+    uiState.avatarState.layers[name] = on;
+  }
+  if (cue.clear || cue.layers) {
+    ledger.setAvatarState(runtime.getBranchId(), uiState.avatarState);
+  }
+  if (petReady && petWin && !petWin.isDestroyed()) {
+    petWin.webContents.send('avatar-cue', { cue, sentAt: Date.now(), source });
+  }
+  publishState();
+}
+
+function updatePetHit() {
+  if (!petWin || petWin.isDestroyed()) return;
+  const s = ledger.getSettings();
+  const ignoring = !!s.clickThrough || (!petDragging && !petHit);
+  if (ignoring !== petIgnoring) {
+    petWin.setIgnoreMouseEvents(ignoring, { forward: true });
+    petIgnoring = ignoring;
+  }
+}
+
+function placePet(value: { x: number; y: number; width: number; height: number; scale: number }, persist = true) {
+  if (!petWin || petWin.isDestroyed()) return;
+  const bounds = { x: value.x, y: value.y, width: value.width, height: value.height };
+  const old = petWin.getBounds();
+  if (old.width === bounds.width && old.height === bounds.height) petWin.setPosition(bounds.x, bounds.y);
+  else petWin.setBounds(bounds);
+
+  let actual = petWin.getBounds();
+  const display = screen.getDisplayMatching(actual);
+  const clamped = constrainPet(actual, display.bounds);
+  if (actual.x !== clamped.x || actual.y !== clamped.y) {
+    petWin.setPosition(clamped.x, clamped.y);
+    actual = petWin.getBounds();
+  }
+
+  const patch: Partial<EidolonSettings> = {
+    petX: actual.x,
+    petY: actual.y,
+    petWidth: actual.width,
+    petHeight: actual.height,
+    petScale: value.scale,
+    petMonitor: String(display.id),
+    petDpi: Math.round(display.scaleFactor * 96),
+  };
+  if (persist) ledger.updateSettings(patch);
+  updatePetHit();
+  sendAll('avatar-settings', { scale: value.scale });
+  publishState();
+}
+
+function resizePet(scale: number, anchor = { x: 0.5, y: 1 }) {
+  const bounds = petWin.getBounds();
+  const display = screen.getDisplayMatching(bounds);
+  placePet(zoomPet(bounds, scale, display.bounds, anchor));
+}
+
+function petAction(action: string) {
+  const s = ledger.getSettings();
+  if (action === 'zoom-in') resizePet((s.petScale || 1) * 1.2);
+  else if (action === 'zoom-out') resizePet((s.petScale || 1) / 1.2);
+  else if (action === 'reset-size') resizePet(1);
+  else if (action === 'recover') {
+    const bounds = petWin.getBounds();
+    const display = screen.getDisplayMatching(bounds);
+    placePet(recoverPet(bounds, s.petScale || 1, display.workArea));
+  }
+}
+
+function applyWindowSettings() {
+  if (quitting) return;
+  refreshTray();
+  if (!petWin || petWin.isDestroyed()) return;
+  const s = ledger.getSettings();
+  petWin.setAlwaysOnTop(!!s.topmost, 'floating');
+  const current = petWin.getBounds();
+  const requested = {
+    x: Math.round(s.petX ?? current.x),
+    y: Math.round(s.petY ?? current.y),
+    width: s.petWidth || current.width,
+    height: s.petHeight || current.height,
+  };
+  const display = screen.getDisplayMatching(requested);
+  placePet(restorePet(s, display.bounds), false);
+  if (!testMode) petWin.showInactive();
+}
+
+async function loadPet(id: string, force = false) {
+  if (activeAvatar === id && petReady && !force) return;
+  try {
+    uiState.modelFile = modelFile(root, dataDir, id);
+    uiState.avatarError = '';
+  } catch (e) {
+    uiState.modelFile = '';
+    uiState.avatarError = String(e instanceof Error ? e.message : e);
+    publishState();
+    return;
+  }
+  if (activeAvatar && activeAvatar !== id) {
+    uiState.avatarState = { layers: {} };
+    ledger.setAvatarState(runtime.getBranchId(), uiState.avatarState);
+  }
+  activeAvatar = id;
+  petReady = false;
+  refreshPortrait = force;
+  await petWin.loadURL('eidolon-app://pet/?avatar=' + encodeURIComponent(id));
+  refreshIcon();
+}
+
+function petMenu() {
+  return Menu.buildFromTemplate([
+    { label: '打开 Eidolon 观测站', click: showChat },
+    { label: '立即唤醒一次认知跃迁', click: () => void runtime.triggerWakeup('manual_wake', '从桌宠右键唤醒') },
+    { type: 'separator' },
+    { label: '放大', click: () => petAction('zoom-in') },
+    { label: '缩小', click: () => petAction('zoom-out') },
+    { label: '恢复默认大小', click: () => petAction('reset-size') },
+    { label: '移回屏幕内', click: () => petAction('recover') },
+  ]);
+}
+
+function refreshTray() {
+  if (!tray) return;
+  const s = ledger.getSettings();
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: '打开 Eidolon', click: showChat },
+      { label: '显示／隐藏 Live2D 桌宠', click: () => (petWin.isVisible() ? petWin.hide() : petWin.showInactive()) },
+      { label: '移回屏幕内', click: () => petAction('recover') },
+      {
+        label: '鼠标穿透',
+        type: 'checkbox',
+        checked: !!s.clickThrough,
+        click: (item) => {
+          runtime.updateSettings({ clickThrough: item.checked });
+          applyWindowSettings();
+        },
+      },
+      {
+        label: '置顶',
+        type: 'checkbox',
+        checked: !!s.topmost,
+        click: (item) => {
+          runtime.updateSettings({ topmost: item.checked });
+          applyWindowSettings();
+        },
+      },
+      { type: 'separator' },
+      { label: '退出 Eidolon', click: () => void quit() },
+    ]),
+  );
+}
+
+// Subscribe to EidolonRuntime events
+runtime.on('state_changed', () => publishState());
+runtime.on('transition', (record) => {
+  sendAll('eidolon-transition', record);
+  publishState();
+});
+runtime.on('chat_message', (msg) => {
+  sendAll('eidolon-chat', msg);
+  if (msg.role === 'assistant' && msg.proactive) {
+    notifyDesktop(msg.text.slice(0, 80));
+  }
+  publishState();
+});
+runtime.on('avatar_cue', ({ cue, source }) => {
+  try {
+    applyCue(cue, source);
+  } catch {
+    // ignore invalid cue
+  }
+});
+runtime.on('error', (err) => {
+  uiState.error = String(err instanceof Error ? err.message : err);
+  publishState();
+});
+
+function allowSender(event: Electron.IpcMainInvokeEvent, host: 'app' | 'pet') {
+  const win = host === 'app' ? chatWin : petWin;
+  if (!win || win.isDestroyed() || event.sender.isDestroyed() || event.sender !== win.webContents || event.senderFrame !== event.sender.mainFrame) {
+    throw new Error('拒绝非主框架 IPC');
+  }
+  const url = new URL(event.senderFrame!.url);
+  if (url.protocol !== 'eidolon-app:' || url.hostname !== host) {
+    throw new Error('拒绝外部来源 IPC');
+  }
+}
+
+ipcMain.handle('eidolon:invoke', async (event, command: string, args: any = {}) => {
+  if (quitting) return;
+  const isPet = event.sender === petWin?.webContents;
+  allowSender(event, isPet ? 'pet' : 'app');
+
+  // --- Pet window commands ---
+  if (command === 'avatar_descriptor' && isPet) {
+    return {
+      ...modelDescriptor(root, dataDir, activeAvatar),
+      portraitCached: !refreshPortrait && uiState.iconAvatar === activeAvatar,
+      test: testMode,
+    };
+  }
+  if (command === 'avatar_ready' && isPet) {
+    if (args.id !== activeAvatar) return;
+    uiState.catalog = args.catalog;
+    uiState.avatarError = '';
+    petReady = true;
+    runtime.setAvatarCatalog(uiState.catalog);
+    uiState.avatarState = ledger.getAvatarState(runtime.getBranchId());
+    sendAll('avatar-settings', { scale: ledger.getSettings().petScale || 1 });
+    sendAll('avatar-state', { layers: uiState.avatarState.layers });
+    publishState();
+    return;
+  }
+  if (command === 'avatar_portrait' && isPet) {
+    if (args.id !== activeAvatar) return;
+    const data = Buffer.from(args.png.split(',')[1], 'base64');
+    if (data.length > 4 * 1024 * 1024) throw new Error('头像过大');
+    mkdirSync(dirname(iconPath()), { recursive: true });
+    writeFileSync(iconPath(), data);
+    refreshIcon(true);
+    publishState();
+    return;
+  }
+  if (command === 'avatar_applied' && isPet) {
+    uiState.lastAvatarEvent = { source: args.source, cue: args.cue };
+    publishState();
+    return;
+  }
+  if (command === 'avatar_error' && isPet) {
+    if (args.recovering) petReady = false;
+    uiState.avatarError = args.message;
+    publishState();
+    return;
+  }
+  if (command === 'pet_click' && isPet) {
+    showChat();
+    return;
+  }
+  if (command === 'pet_hit' && isPet) {
+    petHit = !!args.hit;
+    updatePetHit();
+    return;
+  }
+  if (command === 'pet_drag' && isPet) {
+    petDragging = !!args.active;
+    updatePetHit();
+    return;
+  }
+  if (command === 'pet_context_menu' && isPet) {
+    if (!testMode) petMenu().popup({ window: petWin });
+    return;
+  }
+  if (command === 'pet_move' && isPet) {
+    if (!Number.isFinite(args.x) || !Number.isFinite(args.y)) return;
+    const s = ledger.getSettings();
+    const old = petWin.getBounds();
+    const requested = { ...old, x: old.x + args.x, y: old.y + args.y };
+    const display = screen.getDisplayMatching(requested);
+    const size = petSize(s.petScale || 1, display.bounds);
+    const dims = size.scale === (s.petScale || 1) ? { width: old.width, height: old.height } : size;
+    placePet({ ...constrainPet({ ...requested, ...dims }, display.bounds), scale: size.scale });
+    return;
+  }
+  if (command === 'pet_scale' && isPet) {
+    if (!Number.isFinite(args.delta)) return;
+    const s = ledger.getSettings();
+    if (Number.isFinite(args.screenX) && Number.isFinite(args.screenY)) {
+      const bounds = petWin.getBounds();
+      const display = screen.getDisplayMatching(bounds);
+      placePet(
+        wheelZoom.next(bounds, s.petScale || 1, args.delta, display.bounds, { x: args.screenX, y: args.screenY }, performance.now()),
+      );
+      return;
+    }
+    resizePet((s.petScale || 1) * Math.exp(-args.delta * 0.001));
+    return;
+  }
+  if (isPet) throw new Error('桌宠窗口无权访问此操作');
+
+  // --- App / Observatory commands ---
+  if (command === 'get_state') return buildAppState();
+  if (command === 'clear_error') {
+    uiState.error = '';
+    publishState();
+    return;
+  }
+  if (command === 'send_message') {
+    uiState.error = '';
+    return runtime.sendUserMessage(String(args.text || ''));
+  }
+  if (command === 'inject_signal') {
+    uiState.error = '';
+    return runtime.injectExternalSignal(String(args.text || ''));
+  }
+  if (command === 'wake_now') {
+    uiState.error = '';
+    return runtime.triggerWakeup(args.kind || 'manual_wake', String(args.reason || '用户手动触发认知跃迁'));
+  }
+  if (command === 'consolidate_now') {
+    uiState.error = '';
+    return runtime.triggerWakeup('consolidation_tick', '手动触发睡眠记忆整合');
+  }
+  if (command === 'switch_branch') {
+    const snap = runtime.switchBranch(String(args.branchId));
+    uiState.avatarState = ledger.getAvatarState(snap.activeBranchId);
+    sendAll('avatar-state', { layers: uiState.avatarState.layers });
+    publishState();
+    return buildAppState();
+  }
+  if (command === 'fork_branch') {
+    const created = runtime.forkActiveBranch(String(args.name || ''), {
+      upToTick: typeof args.upToTick === 'number' ? args.upToTick : undefined,
+      asInjectedClone: args.asInjectedClone === true,
+    });
+    if (args.switchTo !== false) runtime.switchBranch(created.id);
+    publishState();
+    return { branch: created, state: buildAppState() };
+  }
+  if (command === 'create_branch') {
+    const created = ledger.createBranch(String(args.name || '新认知轨迹'), 'causal');
+    runtime.switchBranch(created.id);
+    publishState();
+    return { branch: created, state: buildAppState() };
+  }
+  if (command === 'update_settings') {
+    const prevAvatar = ledger.getSettings().avatar;
+    const next = runtime.updateSettings(args.patch || {});
+    const isGeom = geometryKeys.some((k) => Object.hasOwn(args.patch || {}, k));
+    if (isGeom || Object.hasOwn(args.patch || {}, 'topmost') || Object.hasOwn(args.patch || {}, 'clickThrough')) {
+      applyWindowSettings();
+    }
+    if (prevAvatar !== next.avatar) {
+      await loadPet(next.avatar);
+    }
+    publishState();
+    return buildAppState();
+  }
+  if (command === 'memory_action') {
+    const branchId = runtime.getBranchId();
+    if (args.action === 'add') {
+      ledger.addMemory(branchId, { tier: args.tier || 'semantic', text: String(args.text || ''), salience: 0.85 }, 0, 'causal', true);
+    } else if (args.action === 'edit') {
+      ledger.editMemory(branchId, String(args.id), String(args.text || ''));
+    } else if (args.action === 'delete') {
+      ledger.deleteMemory(branchId, String(args.id));
+    }
+    publishState();
+    return buildAppState();
+  }
+  if (command === 'goal_action') {
+    const branchId = runtime.getBranchId();
+    const headTick = ledger.listTransitions(branchId, 1).at(-1)?.tickSeq ?? 0;
+    const maxGoals = ledger.getSettings().maxActiveGoals;
+    ledger.applyGoalUpdates(branchId, [args.update], headTick, maxGoals);
+    publishState();
+    return buildAppState();
+  }
+  if (command === 'avatar_cue') {
+    applyCue(args.cue, 'debug');
+    return;
+  }
+  if (command === 'avatar_pick') {
+    const avatars = readAvatarRegistry(root).avatars;
+    if (!avatars[args.id]) throw new Error('未知角色');
+    const result = await dialog.showOpenDialog(chatWin, {
+      title: '选择 ' + avatars[args.id].name + ' 的 model3.json',
+      properties: ['openFile'],
+      filters: [{ name: 'Live2D 模型', extensions: ['json'] }],
+    });
+    return result.canceled ? null : result.filePaths[0];
+  }
+  if (command === 'avatar_location') {
+    uiState.modelPaths = setModelLocation(dataDir, args.id, args.path, readAvatarRegistry(root).avatars);
+    if (args.id === ledger.getSettings().avatar) {
+      await loadPet(args.id, true);
+    }
+    publishState();
+    return uiState.modelPaths;
+  }
+  if (command === 'run_experiment') {
+    if (args.kind === 'benchmark') {
+      return runFourGroupBenchmark({ durationHours: 72 });
+    }
+    if (args.kind === 'identity') {
+      return runIdentityProbeExperiment();
+    }
+    throw new Error('未知实验类型');
+  }
+  if (command === 'window_action') {
+    if (args.action === 'minimize') chatWin.minimize();
+    else if (args.action === 'maximize') chatWin.isMaximized() ? chatWin.unmaximize() : chatWin.maximize();
+    else if (args.action === 'close') chatWin.close();
+    else if (args.action === 'exit') void quit();
+    return;
+  }
+  throw new Error('未知指令：' + command);
+});
+
+function staticResponse(file: string) {
+  const ext = file.split('.').pop();
+  const types: Record<string, string> = {
+    html: 'text/html; charset=utf-8',
+    js: 'text/javascript; charset=utf-8',
+    css: 'text/css; charset=utf-8',
+    json: 'application/json; charset=utf-8',
+    png: 'image/png',
+    ico: 'image/x-icon',
+    svg: 'image/svg+xml',
+    webp: 'image/webp',
+    wasm: 'application/wasm',
+  };
+  return new Response(readFileSync(file), {
+    headers: { 'Content-Type': types[ext ?? ''] || 'application/octet-stream', 'Cache-Control': 'no-store' },
+  });
+}
+
+async function handleProtocol(request: Request) {
+  try {
+    const url = new URL(request.url);
+    const path = decodeURIComponent(url.pathname);
+    if (url.hostname === 'app') {
+      if (path === '/' || path === '/index.html') return staticResponse(join(built, 'app/index.html'));
+      if (path === '/app.js') return staticResponse(join(built, 'app/app.js'));
+      if (path === '/styles.css') return staticResponse(join(built, 'app/styles.css'));
+      if (path === '/portrait.png') {
+        return staticResponse(existsSync(iconPath()) ? iconPath() : join(root, 'assets/icon.png'));
+      }
+    }
+    if (url.hostname === 'pet') {
+      if (path === '/' || path === '/index.html') return staticResponse(join(built, 'pet/index.html'));
+      if (path === '/pet.js') return staticResponse(join(built, 'pet/pet.js'));
+      if (path === '/core.js') return staticResponse(join(root, 'vendor/cubism-web-core/live2dcubismcore.min.js'));
+      if (path.startsWith('/shaders/')) {
+        return staticResponse(confinedFile(join(root, 'vendor/cubism-web-framework/Shaders/WebGL'), path.slice('/shaders/'.length)));
+      }
+      if (path.startsWith('/model/')) {
+        const match = /^\/model\/([^/]+)\/(.*)$/.exec(path);
+        if (!match || match[1] !== activeAvatar) return new Response(null, { status: 403 });
+        return staticResponse(confinedFile(dirname(modelFile(root, dataDir, activeAvatar)), match[2]));
+      }
+    }
+    return new Response(null, { status: 404 });
+  } catch (err) {
+    console.error('[Eidolon resource]', err);
+    return new Response('资源不可用', { status: 404 });
+  }
+}
+
+async function quit() {
+  if (stopping) return stopping;
+  quitting = true;
+  petReady = false;
+  clearInterval(gazeTimer);
+  gazeTimer = undefined;
+  globalShortcut.unregisterAll();
+  runtime.stop();
+  stopping = (async () => {
+    for (const w of BrowserWindow.getAllWindows()) w.destroy();
+    tray?.destroy();
+    ledger.close();
+    app.exit(0);
+  })();
+  return stopping;
+}
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', showChat);
+  app.on('before-quit', (e) => {
+    if (!quitting) {
+      e.preventDefault();
+      void quit();
+    }
+  });
+  app.on('window-all-closed', () => {});
+
+  void app.whenReady().then(async () => {
+    protocol.handle('eidolon-app', handleProtocol);
+    const preload = join(built, 'electron/preload.cjs');
+    const icon = join(root, 'assets/icon.ico');
+    const webPreferences: Electron.WebPreferences = {
+      preload,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+      offscreen: testMode,
+    };
+
+    chatWin = new BrowserWindow({
+      width: 920,
+      height: 780,
+      minWidth: 640,
+      minHeight: 600,
+      show: !testMode,
+      frame: false,
+      backgroundColor: '#f1f5f9',
+      icon,
+      webPreferences,
+    });
+    petWin = new BrowserWindow({
+      width: 400,
+      height: 600,
+      show: false,
+      frame: false,
+      transparent: true,
+      backgroundColor: '#00000000',
+      thickFrame: false,
+      hasShadow: false,
+      resizable: false,
+      skipTaskbar: true,
+      focusable: false,
+      webPreferences,
+    });
+
+    for (const w of [chatWin, petWin]) {
+      w.webContents.setWindowOpenHandler(({ url }) => {
+        if (/^https?:/.test(url) && !testMode) void shell.openExternal(url);
+        return { action: 'deny' };
+      });
+      w.webContents.on('will-navigate', (event, url) => {
+        const target = new URL(url);
+        if (target.protocol !== 'eidolon-app:' || !['app', 'pet'].includes(target.hostname)) {
+          event.preventDefault();
+        }
+      });
+      w.webContents.session.setPermissionRequestHandler((_c, _p, cb) => cb(false));
+    }
+
+    chatWin.on('close', (e) => {
+      if (!quitting) {
+        e.preventDefault();
+        chatWin.hide();
+      }
+    });
+
+    if (!testMode) {
+      tray = new Tray(icon);
+      tray.setToolTip('Eidolon');
+      tray.on('click', showChat);
+      refreshTray();
+      globalShortcut.register('CommandOrControl+Alt+E', showChat);
+      globalShortcut.register('CommandOrControl+Alt+Shift+E', () => {
+        const cur = ledger.getSettings().clickThrough;
+        runtime.updateSettings({ clickThrough: !cur });
+        applyWindowSettings();
+      });
+    }
+
+    gazeTimer = setInterval(() => {
+      if (!quitting && petReady && !petWin.isDestroyed() && !petWin.webContents.isDestroyed() && !testMode) {
+        const pt = screen.getCursorScreenPoint();
+        const b = petWin.getBounds();
+        petWin.webContents.send('avatar-gaze', {
+          x: Math.max(-1, Math.min(1, (pt.x - b.x - b.width / 2) / (b.width / 2))),
+          y: Math.max(-1, Math.min(1, -(pt.y - b.y - b.height / 2) / (b.height / 2))),
+          visible: petWin.isVisible(),
+          clientX: pt.x - b.x,
+          clientY: pt.y - b.y,
+          inside: pt.x >= b.x && pt.x < b.x + b.width && pt.y >= b.y && pt.y < b.y + b.height,
+        });
+      }
+    }, 33);
+    gazeTimer.unref();
+
+    runtime.start();
+    applyWindowSettings();
+    await chatWin.loadURL('eidolon-app://app/');
+    void loadPet(ledger.getSettings().avatar || 'deepseek');
+
+    if (testMode) {
+      console.log('[Eidolon smoke] App window & runtime ready');
+      setTimeout(() => void quit(), 1500);
+    }
+  });
+}
