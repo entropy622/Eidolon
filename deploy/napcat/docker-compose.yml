@@ -1,0 +1,20 @@
+services:
+  napcat:
+    image: lmq8267/napcat:v4.18.38
+    container_name: eidolon-napcat
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      - NAPCAT_UID=${NAPCAT_UID:-1000}
+      - NAPCAT_GID=${NAPCAT_GID:-1000}
+    ports:
+      # OneBot v11 Forward WebSocket (务必在 NapCat WebUI 里配置强 Access Token！)
+      - "3001:3001"
+      # WebUI 仅监听本机回环；在 GCP 云服务器上通过 SSH 隧道访问：
+      #   ssh -L 6099:127.0.0.1:6099 <user>@<GCP_IP>
+      # 然后本机浏览器打开 http://127.0.0.1:6099/webui
+      - "127.0.0.1:6099:6099"
+    volumes:
+      - ./data/qq:/app/.config/QQ
+      - ./data/config:/app/napcat/config
+      - ./data/plugins:/app/napcat/plugins
