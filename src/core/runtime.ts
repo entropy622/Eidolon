@@ -67,6 +67,8 @@ export class EidolonRuntime extends EventEmitter {
   private wakeTimer: ReturnType<typeof setTimeout> | null = null;
   private nextWakeupAtMs: number | null = null;
   private nextWakeupReason = '';
+  private lastPrefixMatchRate: number | null = null;
+  private lastTurnCacheHitRate: number | null = null;
   private avatarCatalog: AvatarCatalog | null = null;
   private stopped = false;
 
@@ -141,6 +143,8 @@ export class EidolonRuntime extends EventEmitter {
       liveToolStatus: this.liveToolStatus,
       nextWakeupAtMs: this.nextWakeupAtMs,
       nextWakeupReason: this.nextWakeupReason,
+      lastPrefixMatchRate: this.lastPrefixMatchRate,
+      lastTurnCacheHitRate: this.lastTurnCacheHitRate,
       selfModel: this.ledger.getSelfModel(this.activeBranchId),
       metabolic: this.ledger.getMetabolicSnapshot(this.activeBranchId, now),
       chain: this.ledger.verifyChain(this.activeBranchId),
@@ -403,14 +407,18 @@ export class EidolonRuntime extends EventEmitter {
     }
 
     const isExternalSignal = event.kind === 'external_signal';
-    const availableTools = (this.organs?.listTools() ?? []).filter(
-      (t) => !(isExternalSignal && EXTERNAL_BLOCKED_TOOLS.has(t.name)),
-    );
+    // Keep full tool list in system prompt for 100% KV-cache stability across event kinds;
+    // security is still strictly enforced via runtime hard-blocking below + dynamic tail notice.
+    const availableTools = this.organs?.listTools() ?? [];
+    const restrictedTools = isExternalSignal ? [...EXTERNAL_BLOCKED_TOOLS] : [];
+    const cycleWorldDashboard = this.getWorldDashboard?.();
     const workingObservations: Array<{ record: ToolCallRecord; fullOutput: string; imageDataUrl?: string }> = [];
     const interjectedUserMessages: Array<{ text: string; wallClockMs: number }> = [];
     const toolTrace: ToolCallRecord[] = [];
     let totalTokensIn = 0;
     let totalTokensOut = 0;
+    let totalCacheReadTokens = 0;
+    let totalCacheWriteTokens = 0;
     let step = 0;
     let lastSignature = '';
     let identicalRepeatCount = 0;
@@ -449,12 +457,24 @@ export class EidolonRuntime extends EventEmitter {
         tools: availableTools,
         workingObservations,
         interjectedUserMessages,
-        worldDashboard: this.getWorldDashboard?.(),
+        worldDashboard: cycleWorldDashboard,
+        restrictedTools,
       });
 
       const response = await this.llm.invoke(spec, bundle, event);
       totalTokensIn += response.tokensIn;
       totalTokensOut += response.tokensOut;
+      totalCacheReadTokens += response.cacheReadTokens ?? 0;
+      totalCacheWriteTokens += response.cacheWriteTokens ?? 0;
+      if (typeof response.prefixMatchRatio === 'number') {
+        this.lastPrefixMatchRate = response.prefixMatchRatio;
+      }
+      if (response.tokensIn > 0 && (response.cacheReadTokens !== undefined || response.cacheWriteTokens !== undefined)) {
+        const read = response.cacheReadTokens ?? 0;
+        if (read > 0 || (response.cacheWriteTokens ?? 0) > 0) {
+          this.lastTurnCacheHitRate = Number((read / Math.max(response.tokensIn, read)).toFixed(4));
+        }
+      }
       decision = { ...response.decision };
 
       // If user interjected while the model was generating a silent/final response, give the model one more turn to see it!
@@ -678,6 +698,8 @@ export class EidolonRuntime extends EventEmitter {
       selfModelSnapshot: nextSelf,
       tokensIn: totalTokensIn,
       tokensOut: totalTokensOut,
+      cacheReadTokens: totalCacheReadTokens,
+      cacheWriteTokens: totalCacheWriteTokens,
     });
 
     this.emit('transition', record);

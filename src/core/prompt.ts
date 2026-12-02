@@ -10,6 +10,9 @@ import type { ToolCallRecord, ToolDefinition } from '../organs/types.ts';
 export interface CognitivePromptBundle {
   system: string;
   user: string;
+  cachePrefix: string;
+  cacheSuffix: string;
+  cacheKey: string;
   projectionHashInput: string;
   images?: Array<{ label: string; dataUrl: string }>;
 }
@@ -33,6 +36,7 @@ export function buildCognitivePrompt(params: {
   workingObservations?: Array<{ record: ToolCallRecord; fullOutput: string; imageDataUrl?: string }>;
   interjectedUserMessages?: Array<{ text: string; wallClockMs: number }>;
   worldDashboard?: Record<string, unknown>;
+  restrictedTools?: string[];
 }): CognitivePromptBundle {
   const {
     ledger,
@@ -45,6 +49,7 @@ export function buildCognitivePrompt(params: {
     workingObservations = [],
     interjectedUserMessages = [],
     worldDashboard,
+    restrictedTools = [],
   } = params;
   const projection = ledger.buildModelStateProjection(branchId);
 
@@ -65,11 +70,12 @@ export function buildCognitivePrompt(params: {
           .join('\n')
       : '当前未加载 Live2D 表情目录，avatarCue 留空即可。';
 
-  const toolsSection = tools.length
+  const sortedTools = [...tools].sort((a, b) => a.name.localeCompare(b.name));
+  const toolsSection = sortedTools.length
     ? [
         '=== 你的主动世界感知与行动器官（Tools）===',
         '你不需要被动等待别人喂给你上下文！任何时候你想看世界、查自己的房间笔记、跑代码验证想法、逛内置世界浏览器或查看 QQ 消息，只需输出 action="tool_call" 并填写 toolCalls 数组（可一次调用多个工具）。工具返回真实世界结果后，你可以继续探索，直到你自己觉得够了再选择 speak / silent / consolidate 结束本轮。',
-        ...tools.map(
+        ...sortedTools.map(
           (t) => `- ${t.name} [${t.organ}]: ${t.description} | 参数: ${JSON.stringify(t.parameters)}`,
         ),
       ].join('\n')
@@ -216,6 +222,14 @@ export function buildCognitivePrompt(params: {
           },
         }
       : {}),
+    ...(restrictedTools.length > 0
+      ? {
+          restrictedToolsThisTurn: {
+            blocked: restrictedTools,
+            reason: '本轮由外部不可信消息触发，高危本地工具已由运行时锁定禁止调用',
+          },
+        }
+      : {}),
     incomingEvent: {
       kind: event.kind,
       text: event.text,
@@ -249,9 +263,17 @@ export function buildCognitivePrompt(params: {
   const images = [...incomingImages, ...observationImages].slice(-4);
 
   const user = JSON.stringify(payloadObj, null, 2);
+  const splitMarker = '\n    "selfModel":';
+  const splitIdx = user.indexOf(splitMarker);
+  const cachePrefix = splitIdx > 0 ? user.slice(0, splitIdx) : '';
+  const cacheSuffix = splitIdx > 0 ? user.slice(splitIdx) : user;
+
   return {
     system,
     user,
+    cachePrefix,
+    cacheSuffix,
+    cacheKey: `eidolon-${branchId}`,
     projectionHashInput: JSON.stringify(projection),
     images: images.length ? images : undefined,
   };

@@ -12,7 +12,56 @@ export interface LlmResponse {
   decision: CognitiveDecision;
   tokensIn: number;
   tokensOut: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  prefixMatchRatio?: number;
   rawText: string;
+}
+
+export function computeLongestCommonPrefixRatio(prev: string, curr: string): number {
+  if (!prev || !curr) return 0;
+  const maxLen = Math.min(prev.length, curr.length);
+  let i = 0;
+  while (i < maxLen && prev.charCodeAt(i) === curr.charCodeAt(i)) {
+    i++;
+  }
+  return Number((i / Math.max(1, curr.length)).toFixed(4));
+}
+
+export function extractCacheUsage(result: any): { cacheReadTokens: number; cacheWriteTokens: number } {
+  if (!result || typeof result !== 'object') return { cacheReadTokens: 0, cacheWriteTokens: 0 };
+  const usage = result.usage ?? {};
+  const raw = usage.raw ?? {};
+  const meta = result.providerMetadata ?? {};
+
+  const pickNum = (...vals: unknown[]): number => {
+    for (const v of vals) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return Math.round(v);
+    }
+    return 0;
+  };
+
+  const cacheReadTokens = pickNum(
+    usage.inputTokenDetails?.cacheReadTokens,
+    usage.cachedInputTokens,
+    raw.prompt_tokens_details?.cached_tokens,
+    raw.prompt_cache_hit_tokens,
+    raw.cache_read_input_tokens,
+    meta.openai?.cachedPromptTokens,
+    meta.anthropic?.cacheReadInputTokens,
+    meta.google?.cachedContentTokenCount,
+    meta.deepseek?.promptCacheHitTokens,
+    meta.deepseek?.prompt_cache_hit_tokens,
+  );
+
+  const cacheWriteTokens = pickNum(
+    usage.inputTokenDetails?.cacheWriteTokens,
+    raw.cache_creation_input_tokens,
+    raw.prompt_cache_miss_tokens,
+    meta.anthropic?.cacheCreationInputTokens,
+  );
+
+  return { cacheReadTokens, cacheWriteTokens };
 }
 
 export interface LlmAdapter {
@@ -698,6 +747,9 @@ export interface CompatibleGenerateInput {
   spec: ModelSpec;
   system?: string;
   prompt: string;
+  cachePrefix?: string;
+  cacheSuffix?: string;
+  cacheKey?: string;
   images?: Array<{ label: string; dataUrl: string }>;
   maxOutputTokens?: number;
   abortSignal?: AbortSignal;
@@ -707,6 +759,7 @@ export async function generateTextCompatible(
   input: CompatibleGenerateInput,
   runner: (opts: any) => Promise<Awaited<ReturnType<typeof generateText>>> = generateText as any,
 ): Promise<Awaited<ReturnType<typeof generateText>>> {
+  const preset = PROVIDER_PRESETS[input.spec.provider] ?? PROVIDER_PRESETS.custom;
   let includeTemperature =
     supportsCustomTemperature(input.spec.model) &&
     typeof input.spec.temperature === 'number' &&
@@ -714,16 +767,14 @@ export async function generateTextCompatible(
   let includeMaxTokens = Boolean(input.maxOutputTokens && input.maxOutputTokens > 0);
   let includeSystem = Boolean(input.system);
   let includeImages = Boolean(input.images && input.images.length > 0);
+  let includeProviderCache = preset.sdk === 'anthropic' || (preset.sdk === 'openai' && Boolean(input.cacheKey));
 
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < 6; attempt++) {
     const effectivePrompt =
       !includeSystem && input.system ? `[系统指令]\n${input.system}\n\n${input.prompt}` : input.prompt;
     const opts: Record<string, unknown> = {
       model: input.model,
     };
-    if (includeSystem && input.system) {
-      opts.system = input.system;
-    }
     if (includeTemperature) {
       opts.temperature = input.spec.temperature;
     }
@@ -733,18 +784,56 @@ export async function generateTextCompatible(
     if (input.abortSignal) {
       opts.abortSignal = input.abortSignal;
     }
-    if (includeImages && input.images && input.images.length > 0) {
+
+    if (includeProviderCache && preset.sdk === 'openai' && input.cacheKey) {
+      opts.providerOptions = { openai: { promptCacheKey: input.cacheKey } };
+    }
+
+    if (includeProviderCache && preset.sdk === 'anthropic' && includeSystem && input.system) {
+      const userParts: Array<Record<string, unknown>> =
+        input.cachePrefix && input.cacheSuffix
+          ? [
+              {
+                type: 'text',
+                text: input.cachePrefix,
+                providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } },
+              },
+              { type: 'text', text: input.cacheSuffix },
+            ]
+          : [{ type: 'text', text: input.prompt }];
+      if (includeImages && input.images && input.images.length > 0) {
+        for (const img of input.images) {
+          userParts.push({ type: 'image', image: img.dataUrl });
+        }
+      }
       opts.messages = [
         {
+          role: 'system',
+          content: input.system,
+          providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } },
+        },
+        {
           role: 'user',
-          content: [
-            { type: 'text', text: effectivePrompt },
-            ...input.images.map((img) => ({ type: 'image' as const, image: img.dataUrl })),
-          ],
+          content: userParts,
         },
       ];
     } else {
-      opts.prompt = effectivePrompt;
+      if (includeSystem && input.system) {
+        opts.system = input.system;
+      }
+      if (includeImages && input.images && input.images.length > 0) {
+        opts.messages = [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: effectivePrompt },
+              ...input.images.map((img) => ({ type: 'image' as const, image: img.dataUrl })),
+            ],
+          },
+        ];
+      } else {
+        opts.prompt = effectivePrompt;
+      }
     }
 
     try {
@@ -760,6 +849,10 @@ export async function generateTextCompatible(
       }
       if (includeSystem && isSystemRoleUnsupportedError(err)) {
         includeSystem = false;
+        continue;
+      }
+      if (includeProviderCache) {
+        includeProviderCache = false;
         continue;
       }
       if (includeImages) {
@@ -808,6 +901,8 @@ export async function testModelConnection(spec: ModelSpec): Promise<ConnectionTe
 }
 
 export class MultiProviderLlm implements LlmAdapter {
+  private lastPromptByModel = new Map<string, string>();
+
   async invoke(
     spec: ModelSpec,
     bundle: CognitivePromptBundle,
@@ -818,11 +913,20 @@ export class MultiProviderLlm implements LlmAdapter {
     }
 
     const model = buildLanguageModel(spec);
+    const fullPrompt = `${bundle.system}\n<<<USER>>>\n${bundle.user}`;
+    const modelKey = `${spec.provider}/${spec.model}`;
+    const prevPrompt = this.lastPromptByModel.get(modelKey) ?? '';
+    const prefixMatchRatio = prevPrompt ? computeLongestCommonPrefixRatio(prevPrompt, fullPrompt) : 0;
+    this.lastPromptByModel.set(modelKey, fullPrompt);
+
     const result = await generateTextCompatible({
       model,
       spec,
       system: bundle.system,
       prompt: bundle.user,
+      cachePrefix: bundle.cachePrefix,
+      cacheSuffix: bundle.cacheSuffix,
+      cacheKey: bundle.cacheKey,
       images: bundle.images,
       maxOutputTokens: spec.maxTokens && spec.maxTokens > 0 ? spec.maxTokens : undefined,
     });
@@ -831,6 +935,9 @@ export class MultiProviderLlm implements LlmAdapter {
     let decision = parseCognitiveDecision(rawText, event);
     let tokensIn = result.usage?.inputTokens ?? approxTokens(bundle.system + bundle.user);
     let tokensOut = result.usage?.outputTokens ?? approxTokens(rawText);
+    const cacheUsage = extractCacheUsage(result);
+    let cacheReadTokens = cacheUsage.cacheReadTokens;
+    let cacheWriteTokens = cacheUsage.cacheWriteTokens;
 
     // If a user message got truncated into unusable broken JSON without a message or tool call, do one concise recovery retry
     if (
@@ -850,6 +957,9 @@ export class MultiProviderLlm implements LlmAdapter {
       const retried = parseCognitiveDecision(retryText, event);
       tokensIn += retry.usage?.inputTokens ?? approxTokens(rawText.slice(0, 1200));
       tokensOut += retry.usage?.outputTokens ?? approxTokens(retryText);
+      const retryCache = extractCacheUsage(retry);
+      cacheReadTokens += retryCache.cacheReadTokens;
+      cacheWriteTokens += retryCache.cacheWriteTokens;
       if (retried.message || retried.toolCalls?.length) {
         decision = retried;
       }
@@ -859,6 +969,9 @@ export class MultiProviderLlm implements LlmAdapter {
       decision,
       tokensIn,
       tokensOut,
+      cacheReadTokens,
+      cacheWriteTokens,
+      prefixMatchRatio,
       rawText,
     };
   }

@@ -1615,6 +1615,22 @@ export function App() {
                       <div className="progress-fill" style={{ width: `${budgetPct}%` }} />
                     </div>
                   </div>
+                  <div className="stat-box">
+                    <div className="stat-label">Prompt Cache 命中监控</div>
+                    <div className="stat-val" style={{ fontSize: 14 }}>
+                      {typeof metabolic.cacheHitRateToday === 'number'
+                        ? `${(metabolic.cacheHitRateToday * 100).toFixed(1)}%`
+                        : typeof snapshot.lastPrefixMatchRate === 'number' && snapshot.lastPrefixMatchRate > 0
+                          ? `前缀 ${(snapshot.lastPrefixMatchRate * 100).toFixed(1)}%`
+                          : '待采样'}
+                    </div>
+                    <div className="meta" style={{ fontSize: 11, marginTop: 4 }}>
+                      读 {(metabolic.cacheReadTokensToday ?? 0).toLocaleString()} / 写 {(metabolic.cacheWriteTokensToday ?? 0).toLocaleString()}
+                      {typeof snapshot.lastPrefixMatchRate === 'number' && snapshot.lastPrefixMatchRate > 0
+                        ? ` · 稳定前缀 ${(snapshot.lastPrefixMatchRate * 100).toFixed(1)}%`
+                        : ''}
+                    </div>
+                  </div>
                 </div>
 
                 <div className="row" style={{ marginTop: 12 }}>

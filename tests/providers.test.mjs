@@ -5,7 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PROVIDER_LIST, PROVIDER_PRESETS } from '../src/core/providers.ts';
 import { ensureEnvTemplate, listDetectedEnvKeys, loadEidolonEnv, parseEnvFile } from '../src/core/env.ts';
+import { EidolonLedger, epochWindowSize } from '../src/core/ledger.ts';
+import { buildCognitivePrompt } from '../src/core/prompt.ts';
 import {
+  computeLongestCommonPrefixRatio,
+  extractCacheUsage,
   generateTextCompatible,
   isMaxTokensUnsupportedError,
   isTemperatureUnsupportedError,
@@ -177,4 +181,107 @@ test('generateTextCompatible proactively omits temperature for gpt-5 and auto-re
   assert.equal('temperature' in customCalls[2], false);
   assert.equal('maxOutputTokens' in customCalls[2], false);
   assert.ok(Array.isArray(customCalls[2].messages), 'images should be preserved when retrying param errors');
+});
+
+test('KV prompt cache optimization achieves >90% prefix reuse across alternating turns and injects Anthropic cacheControl', async () => {
+  // 1) Epoch-anchored window grows monotonically for `stride` turns before trimming once
+  assert.equal(epochWindowSize(16, 16, 40), 16);
+  assert.equal(epochWindowSize(17, 16, 40), 17);
+  assert.equal(epochWindowSize(55, 16, 40), 55);
+  assert.equal(epochWindowSize(56, 16, 40), 16);
+
+  // 2) extractCacheUsage normalizes OpenAI / DeepSeek / Anthropic / AI SDK v6 shapes
+  assert.deepEqual(extractCacheUsage({ usage: { inputTokenDetails: { cacheReadTokens: 8500, cacheWriteTokens: 400 } } }), {
+    cacheReadTokens: 8500,
+    cacheWriteTokens: 400,
+  });
+  assert.deepEqual(extractCacheUsage({ usage: { raw: { prompt_cache_hit_tokens: 9200, prompt_cache_miss_tokens: 300 } } }), {
+    cacheReadTokens: 9200,
+    cacheWriteTokens: 300,
+  });
+
+  // 3) Build realistic seeded ledger and verify high byte-prefix reuse across alternating QQ / desktop / multi-step turns
+  const ledger = new EidolonLedger(':memory:');
+  try {
+    const now = Date.now();
+    for (let i = 1; i <= 50; i++) {
+      ledger.addMemory('main', { tier: 'semantic', text: `核心长期记忆条目 #${i}：关于阿贝尔35、白色相簿2与群友日常的稳定记录`, salience: 0.8 }, i, 'causal', true, now + i);
+    }
+    for (let i = 1; i <= 30; i++) {
+      ledger.addChatMessage({ branchId: 'main', tickSeq: i, role: i % 2 ? 'user' : 'assistant', text: `桌面日常对话消息 #${i}：聊一聊今天看到的有趣内容`, proactive: false, createdAtMs: now + i * 100 });
+    }
+    for (let i = 1; i <= 25; i++) {
+      ledger.appendTransition({
+        branchId: 'main',
+        wallClockMs: now + i * 1000,
+        declaredWakeupMs: 180_000,
+        actualElapsedMs: 180_000,
+        origin: 'causal',
+        provider: 'openai',
+        model: 'gpt-5',
+        event: { id: `seed-${i}`, kind: 'external_signal', text: `群消息 ${i}`, metadata: { source: 'qq', channelLabel: 'QQ群「小群」(111)' }, wallClockMs: now + i * 1000 },
+        decision: { reflection: `第 ${i} 轮平静反思与记录`, action: 'silent', message: '', memoryWrites: [], goalUpdates: [] },
+        selfModelSnapshot: ledger.getSelfModel('main'),
+        tokensIn: 10000,
+        tokensOut: 200,
+        cacheReadTokens: 9400,
+        cacheWriteTokens: 600,
+      });
+    }
+
+    const met = ledger.getMetabolicSnapshot('main', now + 30_000);
+    assert.equal(met.cacheReadTokensToday, 25 * 9400);
+    assert.equal(met.cacheHitRateToday, 0.94);
+
+    const tools = [
+      { name: 'qq_send_message', organ: 'qq', description: '发消息', parameters: {}, execute: async () => '' },
+      { name: 'sandbox_python', organ: 'sandbox', description: '跑python', parameters: {}, execute: async () => '' },
+    ];
+    const b1 = buildCognitivePrompt({
+      ledger,
+      branchId: 'main',
+      event: { id: 't1', kind: 'external_signal', text: '群消息 A', wallClockMs: now + 31_000 },
+      settings: ledger.getSettings(),
+      metabolic: met,
+      tools,
+      restrictedTools: ['sandbox_python'],
+    });
+    const b2 = buildCognitivePrompt({
+      ledger,
+      branchId: 'main',
+      event: { id: 't2', kind: 'user_message', text: '桌面消息 B', wallClockMs: now + 32_000 },
+      settings: ledger.getSettings(),
+      metabolic: met,
+      tools,
+      restrictedTools: [],
+    });
+
+    // System prompt is 100% byte-identical across external_signal and user_message!
+    assert.equal(b1.system, b2.system);
+    assert.equal(b1.cachePrefix + b1.cacheSuffix, b1.user);
+    const ratio = computeLongestCommonPrefixRatio(`${b1.system}\n${b1.user}`, `${b2.system}\n${b2.user}`);
+    assert.ok(ratio >= 0.9, `Expected >= 90% cross-turn prefix match, got ${(ratio * 100).toFixed(2)}%`);
+
+    // Verify Anthropic receives explicit ephemeral cacheControl breakpoints
+    let seenAnthropicOpts = null;
+    await generateTextCompatible(
+      {
+        model: {},
+        spec: { provider: 'anthropic', model: 'claude-sonnet-4-5', temperature: 0.7, maxTokens: 0 },
+        system: b1.system,
+        prompt: b1.user,
+        cachePrefix: b1.cachePrefix,
+        cacheSuffix: b1.cacheSuffix,
+        cacheKey: b1.cacheKey,
+      },
+      async (opts) => {
+        seenAnthropicOpts = opts;
+        return { text: 'ok', usage: {} };
+      },
+    );
+    assert.equal(seenAnthropicOpts.messages[0].providerOptions.anthropic.cacheControl.type, 'ephemeral');
+    assert.equal(seenAnthropicOpts.messages[1].content[0].providerOptions.anthropic.cacheControl.type, 'ephemeral');
+  } finally {
+    ledger.close();
+  }
 });

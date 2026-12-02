@@ -199,6 +199,10 @@ export interface MetabolicSnapshot {
   dayKey: string;
   dailyTokenBudget: number;
   tokensUsedToday: number;
+  tokensInToday: number;
+  cacheReadTokensToday: number;
+  cacheWriteTokensToday: number;
+  cacheHitRateToday: number | null;
   tokensRemaining: number;
   proactiveSpeaksToday: number;
   maxDailyProactiveSpeaks: number;
@@ -273,6 +277,8 @@ export interface RuntimeSnapshot {
   busy: boolean;
   nextWakeupAtMs: number | null;
   nextWakeupReason: string;
+  lastPrefixMatchRate?: number | null;
+  lastTurnCacheHitRate?: number | null;
   selfModel: SelfModel;
   metabolic: MetabolicSnapshot;
   chain: ChainVerification;
