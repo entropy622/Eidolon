@@ -70,6 +70,7 @@ export interface QqMessageItem {
   senderName: string;
   text: string;
   imageUrls?: string[];
+  mentionsSelf?: boolean;
   timeMs: number;
   fromSelf?: boolean;
 }
@@ -413,6 +414,17 @@ export class OneBotQqClient extends EventEmitter {
     return this.getAdminIds().includes(String(userId).trim());
   }
 
+  setSelfId(selfId: string): void {
+    this.selfId = String(selfId || '').trim();
+  }
+
+  isMentioningSelf(item: Pick<QqMessageItem, 'text' | 'mentionsSelf'>): boolean {
+    if (item.mentionsSelf === true) return true;
+    const id = this.selfId.trim();
+    if (!id) return false;
+    return item.text.includes(`@${id}`) || item.text.includes(`qq=${id}`);
+  }
+
   isChannelAllowed(targetType: 'group' | 'private', targetId: string): boolean {
     if (targetType === 'private') {
       // Verified admins can still DM even when general private chat is closed
@@ -491,6 +503,7 @@ export class OneBotQqClient extends EventEmitter {
           }
           if (data.post_type === 'message') {
             const imageUrls: string[] = [];
+            let mentionsSelf = false;
             const text = Array.isArray(data.message)
               ? data.message
                   .map((seg: any) => {
@@ -506,13 +519,22 @@ export class OneBotQqClient extends EventEmitter {
                       return `[图片${imgUrl ? `: ${imgUrl}` : ''}]`;
                     }
                     if (seg.type === 'face') return `[QQ表情:${seg.data?.id ?? ''}]`;
-                    if (seg.type === 'at') return `@${seg.data?.qq ?? ''}`;
+                    if (seg.type === 'at') {
+                      const atQq = String(seg.data?.qq ?? '').trim();
+                      if (this.selfId && atQq === this.selfId) mentionsSelf = true;
+                      return `@${atQq}`;
+                    }
                     return `[${seg.type}]`;
                   })
                   .join('')
               : typeof data.raw_message === 'string' && data.raw_message
                 ? data.raw_message
                 : String(data.message ?? '');
+            if (!mentionsSelf && this.selfId && typeof text === 'string') {
+              if (text.includes(`@${this.selfId}`) || text.includes(`qq=${this.selfId}`)) {
+                mentionsSelf = true;
+              }
+            }
             if (imageUrls.length === 0 && typeof text === 'string') {
               const cqMatches = text.matchAll(/\[CQ:image,[^\]]*url=([^,\]]+)/g);
               for (const m of cqMatches) {
@@ -542,6 +564,7 @@ export class OneBotQqClient extends EventEmitter {
               senderName: String(data.sender?.card || data.sender?.nickname || data.user_id || '未知'),
               text: text.trim(),
               ...(imageUrls.length > 0 ? { imageUrls } : {}),
+              ...(mentionsSelf ? { mentionsSelf: true } : {}),
               timeMs: typeof data.time === 'number' ? data.time * 1000 : Date.now(),
             };
             if (item.text) this.ingestMessage(item);

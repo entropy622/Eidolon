@@ -306,6 +306,14 @@ test('QQ bidirectional allowlist, private-DM gate, and runtime prompt-injection 
   assert.equal(client.getRecentMessages(20).length, 2);
   assert.match(client.getChannelTranscript('group:10001', 10), /主人\(777777\)\[主人\/管理员\]/);
 
+  // Mention detection accurately distinguishes @self vs ordinary group chatter
+  client.setSelfId('20260001');
+  assert.equal(client.isMentioningSelf({ text: '大家晚上吃什么' }), false);
+  assert.equal(client.isMentioningSelf({ text: '@20260001 肥鱼过来玩' }), true);
+  assert.equal(client.isMentioningSelf({ text: '[reply]@20260001 确实' }), true);
+  assert.equal(client.isMentioningSelf({ text: '[CQ:at,qq=20260001] 冒泡' }), true);
+  assert.equal(client.isMentioningSelf({ text: '普通消息', mentionsSelf: true }), true);
+
   // Outgoing & history enforcement
   const registry = new DefaultOrganRegistry();
   registry.registerAll(client.createTools());

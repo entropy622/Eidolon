@@ -100,6 +100,7 @@ const runtime = new EidolonRuntime({
         adminIds: !isOfficial ? qqClient.getAdminIds() : [],
         allowedTargets: allowedSummary,
         allowPrivate: s.qqAllowPrivate !== false,
+        wakeOnlyOnMention: s.qqWakeOnlyOnMention !== false,
         bufferedMessages: qqStatus.bufferedMessages,
         ...(qqStatus.lastError ? { lastError: qqStatus.lastError } : {}),
       },
@@ -556,6 +557,11 @@ qqClient.on('message', (item) => {
   publishState();
   const s = ledger.getSettings();
   if (s.qqEnabled && s.qqMode === 'onebot' && s.qqAutoWakeOnMessage && !quitting) {
+    // When wakeOnlyOnMention is enabled, ordinary group chatter is silently buffered for context
+    // without waking the LLM; only @self mentions (or allowed private DMs) trigger immediate wakeup.
+    if (item.messageType === 'group' && s.qqWakeOnlyOnMention && !qqClient.isMentioningSelf(item)) {
+      return;
+    }
     qqCoalescer.push(item);
   }
 });

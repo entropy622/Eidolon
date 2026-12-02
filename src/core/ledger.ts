@@ -70,6 +70,7 @@ export const DEFAULT_SETTINGS: EidolonSettings = {
   qqWsUrl: 'ws://127.0.0.1:3001',
   qqAccessToken: '',
   qqAutoWakeOnMessage: true,
+  qqWakeOnlyOnMention: true,
   qqAllowedTargets: '',
   qqAllowPrivate: true,
   qqAdminIds: '',

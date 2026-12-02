@@ -246,6 +246,7 @@ export interface EidolonSettings {
   qqWsUrl: string;
   qqAccessToken: string;
   qqAutoWakeOnMessage: boolean;
+  qqWakeOnlyOnMention: boolean;
   qqAllowedTargets: string;
   qqAllowPrivate: boolean;
   qqAdminIds: string;

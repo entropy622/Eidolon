@@ -894,6 +894,9 @@ export function App() {
                     <button type="button" className="btn" aria-pressed={settingsDraft.qqAutoWakeOnMessage} onClick={() => setSettingsDraft({ ...settingsDraft, qqAutoWakeOnMessage: !settingsDraft.qqAutoWakeOnMessage })}>
                       收到 QQ 消息自动醒来：{settingsDraft.qqAutoWakeOnMessage ? '开启' : '关闭'}
                     </button>
+                    <button type="button" className="btn" aria-pressed={settingsDraft.qqWakeOnlyOnMention} onClick={() => setSettingsDraft({ ...settingsDraft, qqWakeOnlyOnMention: !settingsDraft.qqWakeOnlyOnMention })}>
+                      群聊仅 @我 时唤醒：{settingsDraft.qqWakeOnlyOnMention ? '开启' : '关闭'}
+                    </button>
                     <button type="button" className="btn" aria-pressed={settingsDraft.qqAllowPrivate} onClick={() => setSettingsDraft({ ...settingsDraft, qqAllowPrivate: !settingsDraft.qqAllowPrivate })}>
                       允许私聊收发：{settingsDraft.qqAllowPrivate ? '开启' : '已关闭'}
                     </button>
@@ -917,6 +920,7 @@ export function App() {
                           qqWsUrl: settingsDraft.qqWsUrl,
                           qqAccessToken: settingsDraft.qqAccessToken,
                           qqAutoWakeOnMessage: settingsDraft.qqAutoWakeOnMessage,
+                          qqWakeOnlyOnMention: settingsDraft.qqWakeOnlyOnMention,
                           qqAllowedTargets: settingsDraft.qqAllowedTargets,
                           qqAllowPrivate: settingsDraft.qqAllowPrivate,
                           qqAdminIds: settingsDraft.qqAdminIds,
