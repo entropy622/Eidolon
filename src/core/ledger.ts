@@ -31,7 +31,7 @@ export const DEFAULT_SETTINGS: EidolonSettings = {
   baseUrl: '',
   apiKey: '',
   temperature: 0.7,
-  maxTokens: 4096,
+  maxTokens: 0,
   dailyTokenBudget: 120_000,
   minWakeupSeconds: 60,
   maxWakeupSeconds: 14_400,
@@ -280,7 +280,10 @@ export class EidolonLedger {
       .get() as { value: string } | undefined;
     if (!row) return { ...DEFAULT_SETTINGS };
     try {
-      return { ...DEFAULT_SETTINGS, ...JSON.parse(row.value) };
+      const merged = { ...DEFAULT_SETTINGS, ...JSON.parse(row.value) };
+      // Migrate legacy v0.1 default cap (1200) to unlimited (0)
+      if (merged.maxTokens === 1200) merged.maxTokens = 0;
+      return merged;
     } catch {
       return { ...DEFAULT_SETTINGS };
     }
@@ -762,10 +765,10 @@ export class EidolonLedger {
           .run(
             id,
             branchId,
-            u.title.trim().slice(0, 120),
-            (u.rationale ?? '').trim().slice(0, 300),
+            u.title.trim(),
+            (u.rationale ?? '').trim(),
             Math.max(1, Math.min(5, Math.round(u.priority ?? 3))),
-            (u.progressNote ?? '').trim().slice(0, 300),
+            (u.progressNote ?? '').trim(),
             tickSeq,
             tickSeq,
             nowMs,
@@ -785,7 +788,7 @@ export class EidolonLedger {
           )
           .run(
             nextStatus,
-            (u.progressNote ?? '').trim().slice(0, 300),
+            (u.progressNote ?? '').trim(),
             u.priority ? Math.max(1, Math.min(5, Math.round(u.priority))) : null,
             tickSeq,
             nowMs,
@@ -1074,10 +1077,10 @@ export class EidolonLedger {
   } {
     const selfModel = this.getSelfModel(branchId);
     const semanticMemories = this.listMemories(branchId, 'semantic')
-      .slice(0, 20)
+      .slice(0, 80)
       .map((m) => ({ text: m.text, salience: m.salience, sourceTick: m.sourceTick }));
     const episodicMemories = this.listMemories(branchId, 'episodic')
-      .slice(0, 12)
+      .slice(0, 40)
       .map((m) => ({ text: m.text, salience: m.salience, sourceTick: m.sourceTick }));
     const activeGoals = this.listGoals(branchId, true).map((g) => ({
       title: g.title,
@@ -1085,14 +1088,14 @@ export class EidolonLedger {
       priority: g.priority,
       progressNote: g.progressNote,
     }));
-    const recentReflections = this.listTransitions(branchId, 8).map((t) => ({
+    const recentReflections = this.listTransitions(branchId, 20).map((t) => ({
       tickSeq: t.tickSeq,
       eventKind: t.event.kind,
       reflection: t.decision.reflection,
       action: t.decision.action,
       requestedWakeupSec: t.decision.nextWakeupSeconds ?? null,
     }));
-    const recentDialogue = this.listChatMessages(branchId, 16).map((c) => ({
+    const recentDialogue = this.listChatMessages(branchId, 40).map((c) => ({
       tickSeq: c.tickSeq,
       role: c.role,
       text: c.text,

@@ -296,7 +296,7 @@ export function parseCognitiveDecision(raw: string, event: EidolonEvent): Cognit
             : undefined,
         focus: typeof obj.focus === 'string' && obj.focus.trim() ? obj.focus.trim() : undefined,
         openQuestions: Array.isArray(obj.openQuestions)
-          ? obj.openQuestions.filter((q): q is string => typeof q === 'string' && !!q.trim()).slice(0, 5)
+          ? obj.openQuestions.filter((q): q is string => typeof q === 'string' && !!q.trim())
           : undefined,
         action: resolvedAction,
         toolCalls: parsedToolCalls.length ? parsedToolCalls : undefined,
@@ -306,15 +306,13 @@ export function parseCognitiveDecision(raw: string, event: EidolonEvent): Cognit
             ? (obj.avatarCue as CognitiveDecision['avatarCue'])
             : undefined,
         memoryWrites: Array.isArray(obj.memoryWrites)
-          ? obj.memoryWrites
-              .filter(
-                (m): m is { tier?: 'episodic' | 'semantic'; text: string; salience?: number } =>
-                  !!m && typeof m === 'object' && typeof (m as Record<string, unknown>).text === 'string',
-              )
-              .slice(0, 6)
+          ? obj.memoryWrites.filter(
+              (m): m is { tier?: 'episodic' | 'semantic'; text: string; salience?: number } =>
+                !!m && typeof m === 'object' && typeof (m as Record<string, unknown>).text === 'string',
+            )
           : [],
         goalUpdates: Array.isArray(obj.goalUpdates)
-          ? (obj.goalUpdates.slice(0, 6) as CognitiveDecision['goalUpdates'])
+          ? (obj.goalUpdates as CognitiveDecision['goalUpdates'])
           : [],
         nextWakeupSeconds:
           typeof obj.nextWakeupSeconds === 'number' && Number.isFinite(obj.nextWakeupSeconds)
@@ -658,14 +656,16 @@ export class MultiProviderLlm implements LlmAdapter {
     }
 
     const model = buildLanguageModel(spec);
-    const maxOutputTokens = Math.max(4096, spec.maxTokens || 4096);
-    const result = await generateText({
+    const callOptions: Parameters<typeof generateText>[0] = {
       model,
       system: bundle.system,
       prompt: bundle.user,
       temperature: spec.temperature,
-      maxOutputTokens,
-    });
+    };
+    if (spec.maxTokens && spec.maxTokens > 0) {
+      callOptions.maxOutputTokens = spec.maxTokens;
+    }
+    const result = await generateText(callOptions);
 
     const rawText = result.text ?? '';
     let decision = parseCognitiveDecision(rawText, event);
@@ -682,14 +682,13 @@ export class MultiProviderLlm implements LlmAdapter {
       const retry = await generateText({
         model,
         system:
-          '请根据上一轮对话，直接输出一个简短完整的 JSON 对象：{"reflection":"一句话想法","action":"speak","message":"给用户的自然中文回复"}。不要写长篇大论，确保 JSON 闭合完整。',
-        prompt: `用户刚刚说：${event.text}\n你刚才未写完的草稿片段：${rawText.slice(0, 600)}`,
+          '请根据上一轮对话，直接输出一个完整合法的 JSON 对象：{"reflection":"一句话想法","action":"speak","message":"给用户的自然中文回复"}。确保 JSON 闭合完整。',
+        prompt: `用户刚刚说：${event.text}\n你刚才未写完的草稿片段：${rawText.slice(0, 1200)}`,
         temperature: spec.temperature,
-        maxOutputTokens: 1024,
       });
       const retryText = retry.text ?? '';
       const retried = parseCognitiveDecision(retryText, event);
-      tokensIn += retry.usage?.inputTokens ?? approxTokens(rawText.slice(0, 600));
+      tokensIn += retry.usage?.inputTokens ?? approxTokens(rawText.slice(0, 1200));
       tokensOut += retry.usage?.outputTokens ?? approxTokens(retryText);
       if (retried.message || retried.toolCalls?.length) {
         decision = retried;

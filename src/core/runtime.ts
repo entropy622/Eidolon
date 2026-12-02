@@ -523,7 +523,7 @@ export class EidolonRuntime extends EventEmitter {
       phase: decision.action === 'speak' ? 'speaking' : decision.action === 'consolidate' ? 'consolidating' : 'sleeping',
       openQuestions:
         decision.openQuestions && decision.openQuestions.length
-          ? decision.openQuestions.slice(0, 5)
+          ? decision.openQuestions
           : prevSelf.openQuestions,
     };
 

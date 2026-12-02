@@ -73,7 +73,7 @@ export class DefaultOrganRegistry implements OrganRegistry {
       return {
         ok: true,
         organ: def.organ,
-        output: output.length > 16_000 ? output.slice(0, 16_000) + '\n...(已截断)' : output,
+        output: output.length > 120_000 ? output.slice(0, 120_000) + '\n...(已截断，超出 12 万字保护阈值)' : output,
         durationMs: Date.now() - start,
       };
     } catch (err) {

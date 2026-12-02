@@ -111,7 +111,7 @@ export function createSandboxTools(getRoomRoot: () => string): ToolDefinition[] 
         const target = confineToRoom(root, String(args.path ?? ''));
         if (!existsSync(target)) return `文件不存在：${args.path}`;
         const content = readFileSync(target, 'utf8');
-        return content.length > 24_000 ? content.slice(0, 24_000) + '\n...(已截断)' : content;
+        return content.length > 120_000 ? content.slice(0, 120_000) + '\n...(已截断，超出 12 万字保护阈值)' : content;
       },
     },
     {

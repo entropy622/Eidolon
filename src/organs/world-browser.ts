@@ -64,7 +64,7 @@ export const SEMANTIC_SNAPSHOT_SCRIPT = `(maxChars = 6000) => {
 
 export function formatSnapshotForModel(snap: BrowserSnapshot): string {
   const elLines = snap.elements
-    .slice(0, 40)
+    .slice(0, 80)
     .map((e) => `[${e.ref}] <${e.tag}> ${e.text}${e.href ? ` (${e.href})` : ''}`)
     .join('\n');
   return [
@@ -99,7 +99,7 @@ export function createWorldBrowserTools(driver: WorldBrowserDriver): ToolDefinit
       description: '读取内置世界浏览器当前页面的正文内容与可点击元素 ref 列表',
       parameters: { maxChars: '可选，最大正文字符数，默认 6000' },
       async execute(args) {
-        const maxChars = typeof args.maxChars === 'number' ? Math.max(500, Math.min(20_000, args.maxChars)) : 6000;
+        const maxChars = typeof args.maxChars === 'number' ? Math.max(500, Math.min(120_000, args.maxChars)) : 16_000;
         const snap = await driver.snapshot(maxChars);
         return formatSnapshotForModel(snap);
       },

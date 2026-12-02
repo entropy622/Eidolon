@@ -26,6 +26,7 @@ import { createSandboxTools, ensureSandboxRoom } from '../organs/sandbox.ts';
 import { createWorldBrowserTools } from '../organs/world-browser.ts';
 import { OneBotQqClient } from '../organs/qq-onebot.ts';
 import { OfficialQqBotClient } from '../organs/qq-official.ts';
+import { OfficialQqQrBindManager } from '../organs/qq-official-qr.ts';
 import { ElectronWorldBrowser } from './world-browser-host.ts';
 import { confinedFile, modelDescriptor, modelFile, readAvatarRegistry } from '../desktop/model-library.ts';
 import { readModelLocations, setModelLocation } from '../desktop/model-locations.ts';
@@ -56,6 +57,7 @@ const ledger = new EidolonLedger(join(dataDir, 'eidolon.sqlite3'));
 const organs = new DefaultOrganRegistry();
 const qqClient = new OneBotQqClient();
 const officialQqClient = new OfficialQqBotClient();
+const qqQrBind = new OfficialQqQrBindManager();
 let worldBrowser!: ElectronWorldBrowser;
 
 const runtime = new EidolonRuntime({
@@ -175,6 +177,7 @@ function buildAppState() {
       browser: worldBrowser ? worldBrowser.getState() : { open: false, visible: false, url: '', title: '' },
       qq: qqStatus,
       qqRecent,
+      qqQr: qqQrBind.getState(),
       qqBridgeInstalled: existsSync(qqBridgeExe),
       qqBridgeExe,
       tools: organs.listTools().map((t) => ({ name: t.name, organ: t.organ, description: t.description })),
@@ -426,6 +429,7 @@ qqClient.on('message', (item) => {
 });
 
 officialQqClient.on('status', () => publishState());
+qqQrBind.on('state', () => publishState());
 officialQqClient.on('message', (item) => {
   publishState();
   const s = ledger.getSettings();
@@ -630,6 +634,21 @@ ipcMain.handle('eidolon:invoke', async (event, command: string, args: any = {}) 
     const data = (await res2.json()) as { ip?: string };
     return { ip: data.ip || '', raw: data.ip || '' };
   }
+  if (command === 'start_qq_qr_bind') {
+    return qqQrBind.start(async ({ appId, appSecret }) => {
+      runtime.updateSettings({
+        qqEnabled: true,
+        qqMode: 'official',
+        qqBotAppId: appId,
+        qqBotAppSecret: appSecret,
+      });
+      syncOrgans();
+      publishState();
+    });
+  }
+  if (command === 'cancel_qq_qr_bind') {
+    return qqQrBind.cancel();
+  }
   if (command === 'switch_branch') {
     const snap = runtime.switchBranch(String(args.branchId));
     uiState.avatarState = ledger.getAvatarState(snap.activeBranchId);
@@ -782,6 +801,7 @@ async function quit() {
   globalShortcut.unregisterAll();
   qqClient.disconnect();
   officialQqClient.disconnect();
+  qqQrBind.cancel();
   worldBrowser?.destroy();
   runtime.stop();
   stopping = (async () => {

@@ -25,6 +25,7 @@ interface WorldState {
   browser: { open: boolean; visible: boolean; url: string; title: string };
   qq: { connected: boolean; enabled: boolean; wsUrl: string; selfId: string; bufferedMessages: number; lastError: string };
   qqRecent: Array<{ id: string; messageType: string; userId: string; groupId?: string; senderName: string; text: string; timeMs: number }>;
+  qqQr?: { phase: string; qrDataUrl?: string; url?: string; appId?: string; message?: string };
   qqBridgeInstalled?: boolean;
   qqBridgeExe?: string;
   tools: Array<{ name: string; organ: string; description: string }>;
@@ -160,6 +161,12 @@ export function App() {
       setSettingsDraft(appState.snapshot.settings);
     }
   }, [appState?.snapshot.settings]);
+
+  useEffect(() => {
+    if (appState?.world.qqQr?.phase === 'complete' && appState.snapshot.settings) {
+      setSettingsDraft(appState.snapshot.settings);
+    }
+  }, [appState?.world.qqQr?.phase, appState?.world.qqQr?.appId]);
 
   const run = async (fn: () => Promise<unknown>, okMsg = '') => {
     setLocalError('');
@@ -448,36 +455,104 @@ export function App() {
                     <div className="stat-box" style={{ marginTop: 12 }}>
                       <div className="row">
                         <div>
-                          <div className="stat-label">官方机器人 2 步直连（无需开 LuckyLillia）</div>
+                          <div className="stat-label">手机 QQ 扫码一键绑定（或下方手动填 AppID/Secret）</div>
                           <p className="meta" style={{ marginTop: 4 }}>
-                            1. 去 QQ 开放平台（<code>q.qq.com</code>）→ 开发设置 → <b>IP 白名单</b>，把本机国内出口 IP 加进去；
-                            2. 在下方填入 <b>AppID</b> 和 <b>AppSecret</b>，点「保存并连接 QQ」即可！
+                            点右侧「手机 QQ 扫码绑定」会直接生成腾讯官方绑定二维码，扫完自动拿到 AppID & AppSecret 并直连！
+                            如果提示 IP 白名单拦截，再把本机国内 IP 填进 <code>q.qq.com</code> 即可。
                           </p>
                           {detectedIp && (
                             <p style={{ margin: '6px 0 0', fontSize: 13, color: '#065f46' }}>
-                              ✅ 当前国内出口 IP：<code>{detectedIp}</code>（请把这个 IP 填进 q.qq.com 白名单）
+                              ✅ 当前国内出口 IP：<code>{detectedIp}</code>（请填进 q.qq.com → 开发设置 → IP 白名单）
                             </p>
                           )}
                         </div>
-                        <button
-                          type="button"
-                          className="btn"
-                          disabled={detectingIp}
-                          onClick={() =>
-                            void run(async () => {
-                              setDetectingIp(true);
-                              try {
-                                const res = await window.eidolon.invoke('detect_public_ip');
-                                setDetectedIp(res?.ip || '检测失败');
-                              } finally {
-                                setDetectingIp(false);
-                              }
-                            })
-                          }
-                        >
-                          {detectingIp ? '检测中…' : '检测本机国内 IP'}
-                        </button>
+                        <div className="actions">
+                          {world.qqQr?.phase === 'starting' || world.qqQr?.phase === 'waiting' ? (
+                            <button
+                              type="button"
+                              className="btn danger"
+                              onClick={() => void run(() => window.eidolon.invoke('cancel_qq_qr_bind'))}
+                            >
+                              取消扫码
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn primary"
+                              onClick={() => void run(() => window.eidolon.invoke('start_qq_qr_bind'))}
+                            >
+                              手机 QQ 扫码绑定
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn ghost"
+                            disabled={detectingIp}
+                            onClick={() =>
+                              void run(async () => {
+                                setDetectingIp(true);
+                                try {
+                                  const res = await window.eidolon.invoke('detect_public_ip');
+                                  setDetectedIp(res?.ip || '检测失败');
+                                } finally {
+                                  setDetectingIp(false);
+                                }
+                              })
+                            }
+                          >
+                            {detectingIp ? '检测中…' : '检测本机国内 IP'}
+                          </button>
+                        </div>
                       </div>
+
+                      {world.qqQr && world.qqQr.phase !== 'idle' && (
+                        <div
+                          style={{
+                            marginTop: 12,
+                            padding: 14,
+                            borderRadius: 14,
+                            background: '#fff',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 16,
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          {world.qqQr.qrDataUrl && (
+                            <img
+                              src={world.qqQr.qrDataUrl}
+                              alt="QQ 官方机器人扫码绑定二维码"
+                              style={{ width: 180, height: 180, borderRadius: 10, border: '1px solid #e2e8f0' }}
+                            />
+                          )}
+                          <div style={{ flex: 1, minWidth: 200 }}>
+                            <div
+                              style={{
+                                fontSize: 14,
+                                fontWeight: 600,
+                                color:
+                                  world.qqQr.phase === 'complete'
+                                    ? '#065f46'
+                                    : world.qqQr.phase === 'failed' || world.qqQr.phase === 'expired'
+                                      ? '#b91c1c'
+                                      : '#3730a3',
+                              }}
+                            >
+                              {world.qqQr.phase === 'starting' && '正在生成腾讯官方二维码…'}
+                              {world.qqQr.phase === 'waiting' && '等待手机 QQ 扫码确认…'}
+                              {world.qqQr.phase === 'complete' && `✅ 绑定成功（AppID: ${world.qqQr.appId}）`}
+                              {world.qqQr.phase === 'expired' && '二维码已过期'}
+                              {world.qqQr.phase === 'failed' && '扫码绑定失败'}
+                              {world.qqQr.phase === 'cancelled' && '已取消扫码'}
+                            </div>
+                            {world.qqQr.message && (
+                              <p className="meta" style={{ marginTop: 6 }}>
+                                {world.qqQr.message}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     <div className="grid-2" style={{ marginTop: 12 }}>
