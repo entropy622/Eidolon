@@ -89,8 +89,16 @@ test('sandbox_python executes real local Python + PIL and returns generated imag
 test('OneBot QQ meme/image, QQ face, stickers list, and poke tools build valid OneBot v11 actions', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'eidolon-qq-meme-'));
   try {
-    mkdirSync(join(dir, 'stickers'), { recursive: true });
+    mkdirSync(join(dir, 'stickers', 'qq_favorites'), { recursive: true });
+    mkdirSync(join(dir, 'stickers', 'qq_favorites', '_sheets'), { recursive: true });
     writeFileSync(join(dir, 'stickers', 'fish.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(join(dir, 'stickers', 'qq_favorites', 'qq_fav_003.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+    writeFileSync(join(dir, 'stickers', 'qq_favorites', '_sheets', 'preview.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+    writeFileSync(
+      join(dir, 'stickers', 'qq_favorites', 'catalog.json'),
+      JSON.stringify({ tags: { 'qq_fav_003.jpg': '摸鱼划水：论划水 你是比不过我的' } }),
+      'utf8',
+    );
 
     const calls = [];
     const client = new OneBotQqClient();
@@ -104,6 +112,12 @@ test('OneBot QQ meme/image, QQ face, stickers list, and poke tools build valid O
 
     const listRes = await registry.execute('qq_list_stickers', {});
     assert.match(listRes.output, /stickers\/fish\.png/);
+    assert.match(listRes.output, /stickers\/qq_favorites\/qq_fav_003\.jpg — 摸鱼划水/);
+    assert.doesNotMatch(listRes.output, /_sheets/);
+
+    const searchRes = await registry.execute('qq_list_stickers', { query: '划水' });
+    assert.match(searchRes.output, /qq_fav_003\.jpg/);
+    assert.doesNotMatch(searchRes.output, /stickers\/fish\.png/);
 
     const imgRes = await registry.execute('qq_send_image', {
       targetType: 'group',

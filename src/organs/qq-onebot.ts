@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
-import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import type { ToolDefinition } from './types.ts';
 import { confineToRoom, ensureSandboxRoom } from './sandbox.ts';
@@ -463,28 +463,173 @@ export class OneBotQqClient extends EventEmitter {
       {
         name: 'qq_list_stickers',
         organ: 'qq',
-        description: '查看你沙盒里收藏的表情包（stickers/）和相册截图（album/），方便挑一张用 qq_send_image 发给朋友！',
-        parameters: {},
-        execute: async () => {
+        description:
+          '查看你沙盒里收藏的表情包（含 QQ 小号同步的 stickers/qq_favorites/ 及语义标签）和相册截图（album/），支持按关键词筛选，方便挑一张用 qq_send_image(asSticker=true) 发给朋友！',
+        parameters: {
+          query: '可选，关键词搜索（如 "摸鱼"、"波奇"、"咖波"、"震惊"、"开心"、"贴贴"、"炸炉"）',
+          limit: '可选，返回条数上限，默认 50',
+        },
+        execute: async (args) => {
           if (!resolveRoom) return '当前未挂载沙盒房间。';
           const root = ensureSandboxRoom(resolveRoom());
+          const query = String(args.query ?? '').trim().toLowerCase();
+          const limit = typeof args.limit === 'number' ? Math.max(5, Math.min(200, Math.round(args.limit))) : 50;
           const imgExts = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
-          const scan = (sub: string) => {
-            const dir = join(root, sub);
-            if (!existsSync(dir)) return [];
-            return readdirSync(dir)
-              .filter((f) => imgExts.has(extname(f).toLowerCase()))
-              .map((f) => `${sub}/${f}`);
+
+          interface StickerItem {
+            rel: string;
+            tag: string;
+          }
+          const items: StickerItem[] = [];
+
+          const walkStickers = (relSub: string) => {
+            const dir = join(root, relSub);
+            if (!existsSync(dir)) return;
+            let tags: Record<string, string> = {};
+            const catalogPath = join(dir, 'catalog.json');
+            if (existsSync(catalogPath)) {
+              try {
+                const parsed = JSON.parse(readFileSync(catalogPath, 'utf8'));
+                if (parsed?.tags && typeof parsed.tags === 'object') {
+                  tags = parsed.tags;
+                }
+              } catch {
+                // ignore malformed catalog
+              }
+            }
+            for (const entry of readdirSync(dir, { withFileTypes: true })) {
+              if (entry.name.startsWith('_')) continue;
+              const childRel = `${relSub}/${entry.name}`;
+              if (entry.isDirectory()) {
+                walkStickers(childRel);
+              } else if (imgExts.has(extname(entry.name).toLowerCase())) {
+                items.push({
+                  rel: childRel,
+                  tag: typeof tags[entry.name] === 'string' ? tags[entry.name] : '',
+                });
+              }
+            }
           };
-          const stickers = scan('stickers');
-          const album = scan('album').slice(-15);
+
+          walkStickers('stickers');
+
+          const matched = query
+            ? items.filter(
+                (it) =>
+                  it.rel.toLowerCase().includes(query) ||
+                  it.tag.toLowerCase().includes(query),
+              )
+            : items;
+
+          // Prioritize stickers with semantic tags first so the model always sees the best-described memes
+          matched.sort((a, b) => Number(Boolean(b.tag)) - Number(Boolean(a.tag)) || a.rel.localeCompare(b.rel));
+          const shown = matched.slice(0, limit);
+
+          const albumDir = join(root, 'album');
+          const album = existsSync(albumDir)
+            ? readdirSync(albumDir)
+                .filter((f) => imgExts.has(extname(f).toLowerCase()))
+                .map((f) => `album/${f}`)
+                .slice(-10)
+            : [];
+
+          const header = query
+            ? `【表情包搜索「${query}」命中 ${matched.length} 张（展示前 ${shown.length} 张）】`
+            : `【表情包收藏夹 stickers/ 共 ${items.length} 张（优先展示带说明的 ${shown.length} 张，可用 query 按关键词搜）】`;
+
           return [
-            `【表情包收藏夹 stickers/ (${stickers.length} 张)】`,
-            stickers.length ? stickers.join('\n') : '(空——可以用 sandbox_download_file 收藏网图，或用 sandbox_python 自己画一张！)',
+            header,
+            shown.length
+              ? shown.map((it) => (it.tag ? `${it.rel} — ${it.tag}` : it.rel)).join('\n')
+              : '(没有匹配的表情包，可以换个关键词，或用 qq_sync_favorites 同步 QQ 收藏表情)',
             '',
             `【最近相册截图 album/ (${album.length} 张)】`,
             album.length ? album.join('\n') : '(空)',
           ].join('\n');
+        },
+      },
+      {
+        name: 'qq_sync_favorites',
+        organ: 'qq',
+        description:
+          '从当前登录的 QQ 小号主动同步最新的「收藏表情」到本地 stickers/qq_favorites/ 目录（通过 NapCat fetch_custom_face 扩展 API），之后即可用 qq_list_stickers 和 qq_send_image 发送！',
+        parameters: {
+          count: '可选，最多拉取条数，默认 150',
+        },
+        execute: async (args) => {
+          if (!resolveRoom) throw new Error('当前未挂载沙盒房间，无法保存表情包');
+          const root = ensureSandboxRoom(resolveRoom());
+          const count = typeof args.count === 'number' ? Math.max(10, Math.min(300, Math.round(args.count))) : 150;
+          const res = await this.callAction('fetch_custom_face', { count }, 20_000);
+          const urls: string[] = Array.isArray(res) ? res.filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u)) : [];
+          if (!urls.length) {
+            return 'QQ 收藏表情接口返回为空（可能尚未收藏表情，或当前 OneBot 后端不支持 fetch_custom_face）。';
+          }
+
+          const favDir = join(root, 'stickers', 'qq_favorites');
+          mkdirSync(favDir, { recursive: true });
+          const manifestPath = join(favDir, 'manifest.json');
+          const existingUrls = new Set<string>();
+          if (existsSync(manifestPath)) {
+            try {
+              const prev = JSON.parse(readFileSync(manifestPath, 'utf8'));
+              for (const it of prev?.items ?? []) {
+                if (typeof it?.url === 'string') existingUrls.add(it.url);
+              }
+            } catch {
+              // ignore
+            }
+          }
+
+          const detectExt = (buf: Buffer): string => {
+            if (buf.length >= 4 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return '.gif';
+            if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return '.png';
+            if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return '.jpg';
+            if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return '.webp';
+            return '.png';
+          };
+
+          let added = 0;
+          let skipped = 0;
+          let failed = 0;
+          const items: Array<{ index: number; file: string; url: string; bytes: number; ext: string }> = [];
+
+          for (let i = 0; i < urls.length; i++) {
+            const url = urls[i];
+            const hash = createHash('sha1').update(url).digest('hex').slice(0, 10);
+            const existingFile = readdirSync(favDir).find((f) => f.includes(hash) || f.startsWith(`qq_fav_${String(i + 1).padStart(3, '0')}.`));
+            if (existingUrls.has(url) && existingFile) {
+              skipped++;
+              items.push({ index: i + 1, file: `stickers/qq_favorites/${existingFile}`, url, bytes: statSync(join(favDir, existingFile)).size, ext: extname(existingFile) });
+              continue;
+            }
+            try {
+              const resp = await fetch(url, { signal: AbortSignal.timeout(12_000) });
+              if (!resp.ok) {
+                failed++;
+                continue;
+              }
+              const buf = Buffer.from(await resp.arrayBuffer());
+              if (buf.length < 32) {
+                failed++;
+                continue;
+              }
+              const ext = detectExt(buf);
+              const fname = existingFile && !existingUrls.has(url) ? `qq_fav_${hash}${ext}` : `qq_fav_${String(i + 1).padStart(3, '0')}${ext}`;
+              writeFileSync(join(favDir, fname), buf);
+              added++;
+              items.push({ index: i + 1, file: `stickers/qq_favorites/${fname}`, url, bytes: buf.length, ext });
+            } catch {
+              failed++;
+            }
+          }
+
+          writeFileSync(
+            manifestPath,
+            JSON.stringify({ syncedAt: new Date().toISOString(), count: items.length, items }, null, 2),
+            'utf8',
+          );
+          return `QQ 收藏表情同步完成：拉取到 ${urls.length} 条，新下载 ${added} 张，已存在跳过 ${skipped} 张${failed ? `，失败 ${failed} 张` : ''}，保存在 stickers/qq_favorites/。`;
         },
       },
       {
