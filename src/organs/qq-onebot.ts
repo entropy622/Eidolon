@@ -69,8 +69,48 @@ export interface QqMessageItem {
   groupName?: string;
   senderName: string;
   text: string;
+  imageUrls?: string[];
   timeMs: number;
   fromSelf?: boolean;
+}
+
+function detectImageMime(buf: Buffer): string | null {
+  if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 4 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return 'image/gif';
+  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
+/**
+ * Fetches up to `maxImages` incoming QQ image URLs and encodes them as compact data URLs
+ * so Eidolon can directly see QQ photos/memes via multimodal vision without detouring through a browser.
+ */
+export async function fetchQqImagesAsDataUrls(
+  urls: string[],
+  maxImages = 2,
+  fetcher: typeof fetch = fetch,
+): Promise<Array<{ label: string; dataUrl: string }>> {
+  const unique = [...new Set(urls.map((u) => u.trim()).filter((u) => /^https?:\/\//i.test(u)))].slice(-maxImages);
+  const out: Array<{ label: string; dataUrl: string }> = [];
+  for (let i = 0; i < unique.length; i++) {
+    const url = unique[i];
+    try {
+      const res = await fetcher(url, { signal: AbortSignal.timeout(6_000) });
+      if (!res.ok) continue;
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length < 32 || buf.length > 5 * 1024 * 1024) continue;
+      const mime = detectImageMime(buf);
+      if (!mime) continue;
+      out.push({
+        label: `qq_image_${i + 1}`,
+        dataUrl: `data:${mime};base64,${buf.toString('base64')}`,
+      });
+    } catch {
+      // Never block QQ message handling if an image host times out or rejects
+    }
+  }
+  return out;
 }
 
 export interface QqChannelBatch {
@@ -432,11 +472,21 @@ export class OneBotQqClient extends EventEmitter {
             return;
           }
           if (data.post_type === 'message') {
+            const imageUrls: string[] = [];
             const text = Array.isArray(data.message)
               ? data.message
                   .map((seg: any) => {
                     if (seg.type === 'text') return seg.data?.text ?? '';
-                    if (seg.type === 'image') return `[图片${seg.data?.url ? `: ${seg.data.url}` : ''}]`;
+                    if (seg.type === 'image') {
+                      const imgUrl =
+                        typeof seg.data?.url === 'string' && /^https?:\/\//i.test(seg.data.url)
+                          ? seg.data.url
+                          : typeof seg.data?.file === 'string' && /^https?:\/\//i.test(seg.data.file)
+                            ? seg.data.file
+                            : '';
+                      if (imgUrl) imageUrls.push(imgUrl);
+                      return `[图片${imgUrl ? `: ${imgUrl}` : ''}]`;
+                    }
                     if (seg.type === 'face') return `[QQ表情:${seg.data?.id ?? ''}]`;
                     if (seg.type === 'at') return `@${seg.data?.qq ?? ''}`;
                     return `[${seg.type}]`;
@@ -445,6 +495,13 @@ export class OneBotQqClient extends EventEmitter {
               : typeof data.raw_message === 'string' && data.raw_message
                 ? data.raw_message
                 : String(data.message ?? '');
+            if (imageUrls.length === 0 && typeof text === 'string') {
+              const cqMatches = text.matchAll(/\[CQ:image,[^\]]*url=([^,\]]+)/g);
+              for (const m of cqMatches) {
+                const decoded = m[1].replace(/&amp;/g, '&').trim();
+                if (/^https?:\/\//i.test(decoded)) imageUrls.push(decoded);
+              }
+            }
             const groupId = data.group_id ? String(data.group_id) : undefined;
             const rawGroupName = typeof data.group_name === 'string' && data.group_name.trim() ? data.group_name.trim() : undefined;
             if (groupId && rawGroupName) {
@@ -466,6 +523,7 @@ export class OneBotQqClient extends EventEmitter {
               groupName: groupId ? this.getGroupName(groupId) || rawGroupName : undefined,
               senderName: String(data.sender?.card || data.sender?.nickname || data.user_id || '未知'),
               text: text.trim(),
+              ...(imageUrls.length > 0 ? { imageUrls } : {}),
               timeMs: typeof data.time === 'number' ? data.time * 1000 : Date.now(),
             };
             if (item.text) this.ingestMessage(item);

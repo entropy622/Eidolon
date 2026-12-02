@@ -27,6 +27,7 @@ export interface EidolonRuntimeOptions {
   branchId?: string;
   enableTimers?: boolean;
   clock?: () => number;
+  getWorldDashboard?: () => Record<string, unknown>;
 }
 
 /**
@@ -51,6 +52,7 @@ export class EidolonRuntime extends EventEmitter {
   private activeBranchId: string;
   private enableTimers: boolean;
   private clock: () => number;
+  private getWorldDashboard?: () => Record<string, unknown>;
 
   private phase: CognitivePhase = 'sleeping';
   private busy = false;
@@ -76,10 +78,15 @@ export class EidolonRuntime extends EventEmitter {
     this.activeBranchId = options.branchId ?? DEFAULT_BRANCH_ID;
     this.enableTimers = options.enableTimers ?? true;
     this.clock = options.clock ?? (() => Date.now());
+    this.getWorldDashboard = options.getWorldDashboard;
   }
 
   setOrgans(organs: OrganRegistry | undefined): void {
     this.organs = organs;
+  }
+
+  setWorldDashboardProvider(fn: (() => Record<string, unknown>) | undefined): void {
+    this.getWorldDashboard = fn;
   }
 
   start(): void {
@@ -258,6 +265,9 @@ export class EidolonRuntime extends EventEmitter {
         const nextMeta = (event.metadata ?? {}) as Record<string, unknown>;
         const prevMsgs = Array.isArray(prevMeta.newMessages) ? prevMeta.newMessages : [];
         const nextMsgs = Array.isArray(nextMeta.newMessages) ? nextMeta.newMessages : [];
+        const prevImgs = Array.isArray(prevMeta.incomingImages) ? prevMeta.incomingImages : [];
+        const nextImgs = Array.isArray(nextMeta.incomingImages) ? nextMeta.incomingImages : [];
+        const mergedImages = [...prevImgs, ...nextImgs].slice(-2);
         const mergedText = `${existing.event.text}\n${event.text}`.slice(-4000);
         existing.event = {
           ...existing.event,
@@ -268,6 +278,7 @@ export class EidolonRuntime extends EventEmitter {
             ...nextMeta,
             mentionsSelf: Boolean(prevMeta.mentionsSelf || nextMeta.mentionsSelf),
             newMessages: [...prevMsgs, ...nextMsgs].slice(-16),
+            ...(mergedImages.length > 0 ? { incomingImages: mergedImages } : {}),
           },
         };
         return new Promise((resolve, reject) => {
@@ -438,6 +449,7 @@ export class EidolonRuntime extends EventEmitter {
         tools: availableTools,
         workingObservations,
         interjectedUserMessages,
+        worldDashboard: this.getWorldDashboard?.(),
       });
 
       const response = await this.llm.invoke(spec, bundle, event);
@@ -640,6 +652,19 @@ export class EidolonRuntime extends EventEmitter {
         ? currentHead.decision.nextWakeupSeconds * 1000
         : null;
 
+    // Strip heavy base64 data URLs before persisting event metadata into SQLite transitions
+    let persistedEvent = event;
+    if (event.metadata && Array.isArray((event.metadata as Record<string, unknown>).incomingImages)) {
+      const { incomingImages, ...restMeta } = event.metadata as Record<string, unknown>;
+      persistedEvent = {
+        ...event,
+        metadata: {
+          ...restMeta,
+          incomingImageCount: (incomingImages as unknown[]).length,
+        },
+      };
+    }
+
     const record = this.ledger.appendTransition({
       branchId,
       wallClockMs: event.wallClockMs,
@@ -648,7 +673,7 @@ export class EidolonRuntime extends EventEmitter {
       origin: 'causal',
       provider: spec.provider,
       model: spec.model,
-      event,
+      event: persistedEvent,
       decision,
       selfModelSnapshot: nextSelf,
       tokensIn: totalTokensIn,

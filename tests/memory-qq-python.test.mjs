@@ -9,7 +9,12 @@ import { EidolonRuntime } from '../src/core/runtime.ts';
 import { DefaultOrganRegistry } from '../src/organs/types.ts';
 import { createMemoryTools, extractSearchTerms } from '../src/organs/memory.ts';
 import { createSandboxTools } from '../src/organs/sandbox.ts';
-import { detectPromptInjectionSignals, OneBotQqClient, QqChannelCoalescer } from '../src/organs/qq-onebot.ts';
+import {
+  detectPromptInjectionSignals,
+  fetchQqImagesAsDataUrls,
+  OneBotQqClient,
+  QqChannelCoalescer,
+} from '../src/organs/qq-onebot.ts';
 
 test('memory_search retrieves across Chinese memories, dialogue, diaries, and timeline', async () => {
   const ledger = new EidolonLedger(':memory:');
@@ -361,5 +366,78 @@ test('QQ bidirectional allowlist, private-DM gate, and runtime prompt-injection 
   } finally {
     ledger.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('worldDashboard live gauge and direct QQ incoming image vision work without bloating SQLite', async () => {
+  // 1) fetchQqImagesAsDataUrls validates magic bytes and converts to data URLs
+  const pngBytes = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64, 1)]);
+  const fakeFetch = async (url) => {
+    if (String(url).includes('valid.png')) {
+      return { ok: true, arrayBuffer: async () => pngBytes };
+    }
+    return { ok: true, arrayBuffer: async () => Buffer.from('not-an-image-text-payload-12345678901234567890') };
+  };
+  const fetched = await fetchQqImagesAsDataUrls(
+    ['https://example.com/bad.txt', 'https://example.com/valid.png'],
+    2,
+    fakeFetch,
+  );
+  assert.equal(fetched.length, 1);
+  assert.match(fetched[0].dataUrl, /^data:image\/png;base64,/);
+
+  // 2) Runtime passes worldDashboard + incomingImages into prompt, and strips base64 before persisting SQLite
+  const ledger = new EidolonLedger(':memory:');
+  try {
+    let seenBundle = null;
+    const captureLlm = {
+      async invoke(_spec, bundle) {
+        seenBundle = bundle;
+        return {
+          decision: {
+            reflection: '抬眼看见灯亮着，也直接看清了群里的图！',
+            action: 'silent',
+            message: '',
+            memoryWrites: [],
+            goalUpdates: [],
+          },
+          tokensIn: 10,
+          tokensOut: 10,
+          rawText: '{}',
+        };
+      },
+    };
+    const runtime = new EidolonRuntime({
+      ledger,
+      llm: captureLlm,
+      enableTimers: false,
+      getWorldDashboard: () => ({
+        qq: { enabled: true, connected: true, lamp: '亮着（已连接）', allowedTargets: ['摸鱼小群(111)'], allowPrivate: false },
+      }),
+    });
+
+    const rec = await runtime.injectExternalSignal('[QQ 实时消息 · QQ群「摸鱼小群」(111)]\n小明: [图片]', {
+      source: 'qq',
+      channelKey: 'group:111',
+      channelType: 'group',
+      targetId: '111',
+      channelName: '摸鱼小群',
+      channelLabel: 'QQ群「摸鱼小群」(111)',
+      incomingImages: fetched,
+    });
+    assert.ok(rec);
+    assert.ok(seenBundle);
+    assert.equal(seenBundle.images?.length, 1);
+    assert.match(seenBundle.images[0].dataUrl, /^data:image\/png;base64,/);
+    const payload = JSON.parse(seenBundle.user);
+    assert.equal(payload.worldDashboard.qq.lamp, '亮着（已连接）');
+    assert.equal(payload.activeQqChannel.attachedIncomingImagesCount, 1);
+    assert.match(payload.activeQqChannel.visionHint, /直接附带/);
+
+    // Verify SQLite persisted event metadata stripped heavy base64 dataUrl cleanly
+    assert.equal(rec.event.metadata?.incomingImages, undefined);
+    assert.equal(rec.event.metadata?.incomingImageCount, 1);
+  } finally {
+    ledger.close();
   }
 });

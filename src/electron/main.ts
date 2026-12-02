@@ -27,7 +27,12 @@ import { createSandboxTools, ensureSandboxRoom } from '../organs/sandbox.ts';
 import { createWorldBrowserTools } from '../organs/world-browser.ts';
 import { createHomeTools } from '../organs/home.ts';
 import { createMemoryTools } from '../organs/memory.ts';
-import { detectPromptInjectionSignals, OneBotQqClient, QqChannelCoalescer } from '../organs/qq-onebot.ts';
+import {
+  detectPromptInjectionSignals,
+  fetchQqImagesAsDataUrls,
+  OneBotQqClient,
+  QqChannelCoalescer,
+} from '../organs/qq-onebot.ts';
 import { OfficialQqBotClient } from '../organs/qq-official.ts';
 import { OfficialQqQrBindManager } from '../organs/qq-official-qr.ts';
 import { ElectronWorldBrowser } from './world-browser-host.ts';
@@ -67,6 +72,45 @@ const runtime = new EidolonRuntime({
   ledger,
   organs,
   enableTimers: !testMode,
+  getWorldDashboard: () => {
+    const s = ledger.getSettings();
+    const isOfficial = s.qqMode === 'official';
+    const qqStatus = isOfficial ? officialQqClient.getStatus() : qqClient.getStatus();
+    const allowedList = s.qqAllowedTargets
+      .split(/[,，\s]+/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const allowedSummary = allowedList.length
+      ? allowedList.map((id) => {
+          const name = !isOfficial ? qqClient.getGroupName(id) : '';
+          return name ? `${name}(${id})` : id;
+        })
+      : ['不限制'];
+    return {
+      qq: {
+        enabled: s.qqEnabled,
+        mode: s.qqMode,
+        connected: qqStatus.connected,
+        lamp: !s.qqEnabled
+          ? '未开启'
+          : qqStatus.connected
+            ? '亮着（已连接）'
+            : '灭着（未连接或正在重连）',
+        selfId: 'selfId' in qqStatus ? qqStatus.selfId : '',
+        allowedTargets: allowedSummary,
+        allowPrivate: s.qqAllowPrivate !== false,
+        bufferedMessages: qqStatus.bufferedMessages,
+        ...(qqStatus.lastError ? { lastError: qqStatus.lastError } : {}),
+      },
+      worldBrowser: {
+        enabled: s.worldBrowserEnabled,
+        currentUrl: worldBrowser?.getState().url || '',
+      },
+      sandbox: {
+        enabled: s.sandboxEnabled,
+      },
+    };
+  },
 });
 
 function resolveSandboxRoot(): string {
@@ -460,32 +504,37 @@ const qqCoalescer = new QqChannelCoalescer({
     return { channelName, channelLabel, selfId: qqClient.getStatus().selfId };
   },
   onFlush: (batch) => {
-    const s = ledger.getSettings();
-    if (!s.qqEnabled || s.qqMode !== 'onebot' || !s.qqAutoWakeOnMessage || quitting) return;
-    if (!qqClient.isChannelAllowed(batch.channelType, batch.targetId)) return;
-    const lines = batch.items
-      .map((m) => `${m.senderName}(${m.userId}): ${m.text}`)
-      .join('\n');
-    const injectionSignals = detectPromptInjectionSignals(lines);
-    const summary = `[QQ 实时消息 · ${batch.channelLabel}${batch.mentionsSelf ? ' · 有人@你' : ''}]\n${lines}`;
-    void runtime.injectExternalSignal(summary, {
-      source: 'qq',
-      channelKey: batch.channelKey,
-      channelType: batch.channelType,
-      targetId: batch.targetId,
-      channelName: batch.channelName,
-      channelLabel: batch.channelLabel,
-      selfId: qqClient.getStatus().selfId,
-      mentionsSelf: batch.mentionsSelf,
-      ...(injectionSignals.length > 0 ? { injectionSignals } : {}),
-      newMessages: batch.items.map((m) => ({
-        senderName: m.senderName,
-        userId: m.userId,
-        text: m.text,
-        time: new Date(m.timeMs).toLocaleTimeString('zh-CN'),
-      })),
-      channelTranscript: qqClient.getChannelTranscript(batch.channelKey, 16),
-    });
+    void (async () => {
+      const s = ledger.getSettings();
+      if (!s.qqEnabled || s.qqMode !== 'onebot' || !s.qqAutoWakeOnMessage || quitting) return;
+      if (!qqClient.isChannelAllowed(batch.channelType, batch.targetId)) return;
+      const lines = batch.items
+        .map((m) => `${m.senderName}(${m.userId}): ${m.text}`)
+        .join('\n');
+      const injectionSignals = detectPromptInjectionSignals(lines);
+      const imageUrls = batch.items.flatMap((m) => m.imageUrls ?? []);
+      const incomingImages = imageUrls.length > 0 ? await fetchQqImagesAsDataUrls(imageUrls, 2) : [];
+      const summary = `[QQ 实时消息 · ${batch.channelLabel}${batch.mentionsSelf ? ' · 有人@你' : ''}]\n${lines}`;
+      await runtime.injectExternalSignal(summary, {
+        source: 'qq',
+        channelKey: batch.channelKey,
+        channelType: batch.channelType,
+        targetId: batch.targetId,
+        channelName: batch.channelName,
+        channelLabel: batch.channelLabel,
+        selfId: qqClient.getStatus().selfId,
+        mentionsSelf: batch.mentionsSelf,
+        ...(injectionSignals.length > 0 ? { injectionSignals } : {}),
+        ...(incomingImages.length > 0 ? { incomingImages } : {}),
+        newMessages: batch.items.map((m) => ({
+          senderName: m.senderName,
+          userId: m.userId,
+          text: m.text,
+          time: new Date(m.timeMs).toLocaleTimeString('zh-CN'),
+        })),
+        channelTranscript: qqClient.getChannelTranscript(batch.channelKey, 16),
+      });
+    })();
   },
 });
 
