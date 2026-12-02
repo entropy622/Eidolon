@@ -49,7 +49,7 @@ export const DEFAULT_SETTINGS: EidolonSettings = {
   sandboxRoot: '',
   worldBrowserEnabled: true,
   qqEnabled: false,
-  qqMode: 'official',
+  qqMode: 'onebot',
   qqBotAppId: '',
   qqBotAppSecret: '',
   qqBotSandbox: false,

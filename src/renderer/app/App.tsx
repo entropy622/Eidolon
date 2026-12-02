@@ -419,9 +419,9 @@ export function App() {
               <div className="card">
                 <div className="row">
                   <div>
-                    <h2>QQ 连接（支持官方 QQ 机器人直连 / OneBot v11）</h2>
+                    <h2>QQ 连接（默认 OneBot v11 标准协议 · 兼容本地与远程服务器）</h2>
                     <p className="meta">
-                      推荐用「QQ 官方机器人」直接填 AppID 和 AppSecret 直连腾讯官方接口，不需要开任何第三方软件；也可以切到 OneBot v11 接个人 QQ。
+                      支持任意 OneBot v11 正向 WebSocket 服务端（Lagrange / NapCat / 自建 Docker 服务，填本机或远程服务器 <code>ws://地址:端口</code> 均可）；也支持直连 QQ 官方机器人。
                     </p>
                   </div>
                   <span className={`badge ${world.qq.connected ? 'causal' : 'silent'}`}>
@@ -433,18 +433,18 @@ export function App() {
                   <button
                     type="button"
                     className="btn ghost"
-                    aria-pressed={settingsDraft.qqMode === 'official'}
-                    onClick={() => setSettingsDraft({ ...settingsDraft, qqMode: 'official' })}
+                    aria-pressed={settingsDraft.qqMode === 'onebot'}
+                    onClick={() => setSettingsDraft({ ...settingsDraft, qqMode: 'onebot' })}
                   >
-                    QQ 官方机器人（直连 · 推荐）
+                    OneBot v11（默认 · 支持本地/服务器）
                   </button>
                   <button
                     type="button"
                     className="btn ghost"
-                    aria-pressed={settingsDraft.qqMode === 'onebot'}
-                    onClick={() => setSettingsDraft({ ...settingsDraft, qqMode: 'onebot' })}
+                    aria-pressed={settingsDraft.qqMode === 'official'}
+                    onClick={() => setSettingsDraft({ ...settingsDraft, qqMode: 'official' })}
                   >
-                    OneBot v11（个人 QQ / LuckyLillia / NapCat）
+                    QQ 官方机器人（直连）
                   </button>
                 </div>
 
@@ -584,31 +584,22 @@ export function App() {
                     <div className="stat-box" style={{ marginTop: 12 }}>
                       <div className="row">
                         <div>
-                          <div className="stat-label">OneBot v11 个人 QQ 接入（端口 3001）</div>
+                          <div className="stat-label">OneBot v11 标准协议接入（本机或远程服务器）</div>
                           <p className="meta" style={{ marginTop: 4 }}>
-                            1. 启动 LuckyLillia → 2. 在「NTQQ 协议」扫码登录个人 QQ → 3. 确认「OneBot 11」正向 WebSocket 端口为 3001 → 4. 点下方保存连接。
+                            在你的电脑或 Linux 服务器上启动任意 OneBot v11 服务端并开启正向 WebSocket（默认端口 3001），下方填 <code>ws://127.0.0.1:3001</code> 或 <code>ws://你的服务器IP:3001</code> 点保存即可直连。
                           </p>
                         </div>
-                        {world.qqBridgeInstalled && (
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={() => void run(() => window.eidolon.invoke('launch_qq_bridge'), '已启动 LuckyLillia')}
-                          >
-                            启动 LuckyLillia
-                          </button>
-                        )}
                       </div>
                     </div>
 
                     <div className="grid-2" style={{ marginTop: 12 }}>
                       <label className="field">
-                        <span>本地 WebSocket 地址（默认 3001）</span>
+                        <span>OneBot v11 WebSocket 地址</span>
                         <input value={settingsDraft.qqWsUrl} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqWsUrl: e.target.value })} placeholder="ws://127.0.0.1:3001" />
                       </label>
                       <label className="field">
-                        <span>Access Token（默认留空）</span>
-                        <input type="password" value={settingsDraft.qqAccessToken} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqAccessToken: e.target.value })} placeholder="如果桥接器没设密码就留空" />
+                        <span>Access Token（如服务端设了鉴权则填写）</span>
+                        <input type="password" value={settingsDraft.qqAccessToken} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqAccessToken: e.target.value })} placeholder="没设鉴权就留空" />
                       </label>
                       <label className="field" style={{ gridColumn: '1 / -1' }}>
                         <span>可选发言白名单（QQ 号 / 群号，逗号分隔；留空 = 不限制）</span>
