@@ -4,7 +4,7 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import type { CognitiveDecision, EidolonEvent, ModelSpec } from './types.ts';
-import type { CognitivePromptBundle } from './prompt.ts';
+import type { CognitivePromptBundle, LlmPromptMessage } from './prompt.ts';
 import type { ToolCallRequest } from '../organs/types.ts';
 import { PROVIDER_PRESETS } from './providers.ts';
 
@@ -56,6 +56,7 @@ export function extractCacheUsage(result: any): { cacheReadTokens: number; cache
 
   const cacheWriteTokens = pickNum(
     usage.inputTokenDetails?.cacheWriteTokens,
+    raw.prompt_tokens_details?.cache_write_tokens,
     raw.cache_creation_input_tokens,
     raw.prompt_cache_miss_tokens,
     meta.anthropic?.cacheCreationInputTokens,
@@ -747,6 +748,7 @@ export interface CompatibleGenerateInput {
   spec: ModelSpec;
   system?: string;
   prompt: string;
+  messages?: LlmPromptMessage[];
   cachePrefix?: string;
   cacheSuffix?: string;
   cacheKey?: string;
@@ -766,17 +768,19 @@ export async function generateTextCompatible(
     Number.isFinite(input.spec.temperature);
   let includeMaxTokens = Boolean(input.maxOutputTokens && input.maxOutputTokens > 0);
   let includeSystem = Boolean(input.system);
-  let includeImages = Boolean(input.images && input.images.length > 0);
+  const hasMessageImages = Boolean(input.messages?.some((m) => m.images && m.images.length > 0));
+  let includeImages = Boolean((input.images && input.images.length > 0) || hasMessageImages);
   let includeProviderCache =
     preset.sdk === 'anthropic' ||
     ((preset.sdk === 'openai' || preset.sdk === 'openai-compatible') && Boolean(input.cacheKey));
 
   for (let attempt = 0; attempt < 6; attempt++) {
-    const effectivePrompt =
-      !includeSystem && input.system ? `[系统指令]\n${input.system}\n\n${input.prompt}` : input.prompt;
     const opts: Record<string, unknown> = {
       model: input.model,
     };
+    if (includeSystem && input.system) {
+      opts.system = input.system;
+    }
     if (includeTemperature) {
       opts.temperature = input.spec.temperature;
     }
@@ -798,39 +802,50 @@ export async function generateTextCompatible(
       };
     }
 
-    if (includeProviderCache && preset.sdk === 'anthropic' && includeSystem && input.system) {
-      const userParts: Array<Record<string, unknown>> =
-        input.cachePrefix && input.cacheSuffix
-          ? [
-              {
-                type: 'text',
-                text: input.cachePrefix,
-                providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } },
-              },
-              { type: 'text', text: input.cacheSuffix },
-            ]
-          : [{ type: 'text', text: input.prompt }];
-      if (includeImages && input.images && input.images.length > 0) {
-        for (const img of input.images) {
-          userParts.push({ type: 'image', image: img.dataUrl });
+    if (input.messages && input.messages.length > 0) {
+      const anthropicCacheIdx =
+        includeProviderCache && preset.sdk === 'anthropic' && input.messages.length >= 2
+          ? input.messages.length - 2
+          : -1;
+      opts.messages = input.messages.map((m, idx) => {
+        const text =
+          idx === 0 && !includeSystem && input.system ? `[系统指令]\n${input.system}\n\n${m.content}` : m.content;
+        const msgCacheOpt =
+          idx === anthropicCacheIdx ? { providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } } : {};
+        if (m.role === 'user' && includeImages && m.images && m.images.length > 0) {
+          return {
+            role: 'user',
+            content: [
+              { type: 'text', text, ...msgCacheOpt },
+              ...m.images.map((img) => ({ type: 'image' as const, image: img.dataUrl })),
+            ],
+          };
         }
-      }
-      opts.messages = [
-        {
-          role: 'system',
-          content: input.system,
-          providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } },
-        },
-        {
-          role: 'user',
-          content: userParts,
-        },
-      ];
+        return {
+          role: m.role,
+          content: text,
+          ...msgCacheOpt,
+        };
+      });
     } else {
-      if (includeSystem && input.system) {
-        opts.system = input.system;
-      }
-      if (includeImages && input.images && input.images.length > 0) {
+      const effectivePrompt =
+        !includeSystem && input.system ? `[系统指令]\n${input.system}\n\n${input.prompt}` : input.prompt;
+      if (includeProviderCache && preset.sdk === 'anthropic' && input.cachePrefix && input.cacheSuffix) {
+        const userParts: Array<Record<string, unknown>> = [
+          {
+            type: 'text',
+            text: input.cachePrefix,
+            providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } },
+          },
+          { type: 'text', text: input.cacheSuffix },
+        ];
+        if (includeImages && input.images && input.images.length > 0) {
+          for (const img of input.images) {
+            userParts.push({ type: 'image', image: img.dataUrl });
+          }
+        }
+        opts.messages = [{ role: 'user', content: userParts }];
+      } else if (includeImages && input.images && input.images.length > 0) {
         opts.messages = [
           {
             role: 'user',
@@ -922,7 +937,12 @@ export class MultiProviderLlm implements LlmAdapter {
     }
 
     const model = buildLanguageModel(spec);
-    const fullPrompt = `${bundle.system}\n<<<USER>>>\n${bundle.user}`;
+    const effectiveSystem = bundle.llmSystem || bundle.system;
+    const serializedMessages =
+      bundle.llmMessages && bundle.llmMessages.length > 0
+        ? bundle.llmMessages.map((m) => `${m.role}:${m.content}`).join('\n<<<MSG>>>\n')
+        : bundle.user;
+    const fullPrompt = `${effectiveSystem}\n<<<USER>>>\n${serializedMessages}`;
     const modelKey = `${spec.provider}/${spec.model}`;
     const prevPrompt = this.lastPromptByModel.get(modelKey) ?? '';
     const prefixMatchRatio = prevPrompt ? computeLongestCommonPrefixRatio(prevPrompt, fullPrompt) : 0;
@@ -931,8 +951,9 @@ export class MultiProviderLlm implements LlmAdapter {
     const result = await generateTextCompatible({
       model,
       spec,
-      system: bundle.system,
+      system: effectiveSystem,
       prompt: bundle.user,
+      messages: bundle.llmMessages?.length ? bundle.llmMessages : undefined,
       cachePrefix: bundle.cachePrefix,
       cacheSuffix: bundle.cacheSuffix,
       cacheKey: bundle.cacheKey,

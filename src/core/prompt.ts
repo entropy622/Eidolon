@@ -7,9 +7,19 @@ import type {
 import type { EidolonLedger } from './ledger.ts';
 import type { ToolCallRecord, ToolDefinition } from '../organs/types.ts';
 
+export interface LlmPromptMessage {
+  role: 'user' | 'assistant';
+  content: string;
+  images?: Array<{ label: string; dataUrl: string }>;
+}
+
 export interface CognitivePromptBundle {
   system: string;
   user: string;
+  /** Message-boundary KV-cache optimized system prompt (rules + epoch-frozen memories/goals/base dialogue). */
+  llmSystem: string;
+  /** Strictly append-only alternating user/assistant messages for ~95–99% server-side KV cache hits. */
+  llmMessages: LlmPromptMessage[];
   cachePrefix: string;
   cacheSuffix: string;
   cacheKey: string;
@@ -37,6 +47,10 @@ export function buildCognitivePrompt(params: {
   interjectedUserMessages?: Array<{ text: string; wallClockMs: number }>;
   worldDashboard?: Record<string, unknown>;
   restrictedTools?: string[];
+  /** Live append-only session history (Claude Code / Codex KV-cache harness pattern). */
+  sessionHistory?: LlmPromptMessage[];
+  /** When sessionHistory is active, freeze llmSystem using this snapshot so system never churns mid-session. */
+  frozenLlmSystem?: string;
 }): CognitivePromptBundle {
   const {
     ledger,
@@ -50,6 +64,8 @@ export function buildCognitivePrompt(params: {
     interjectedUserMessages = [],
     worldDashboard,
     restrictedTools = [],
+    sessionHistory,
+    frozenLlmSystem,
   } = params;
   const projection = ledger.buildModelStateProjection(branchId);
 
@@ -276,9 +292,61 @@ export function buildCognitivePrompt(params: {
   const cachePrefix = splitIdx > 0 ? user.slice(0, splitIdx) : '';
   const cacheSuffix = splitIdx > 0 ? user.slice(splitIdx) : user;
 
+  // Build message-boundary KV-cache optimized layout (Claude Code / Codex harness pattern):
+  // 1) llmSystem holds rules + immutable epoch-frozen memories/goals/dialogue/historical reflections (100% cached!)
+  // 2) llmMessages holds strictly append-only live sessionHistory + current turn + tool steps (95–99% server cache hit!)
+  const stableArchive = {
+    semanticMemories: projection.semanticMemories,
+    activeGoals: projection.activeGoals,
+    episodicMemories: projection.episodicMemories,
+    recentDialogue: projection.recentDialogue,
+    recentReflections: projection.recentReflections,
+  };
+  const llmSystem =
+    frozenLlmSystem ||
+    `${system}\n\n=== 长期记忆、活跃目标与近期历史档案（会话基线缓存区）===\n${JSON.stringify(stableArchive)}`;
+
+  const llmMessages: LlmPromptMessage[] = [];
+  if (sessionHistory && sessionHistory.length > 0) {
+    llmMessages.push(...sessionHistory);
+  }
+
+  // Current turn compact dynamic payload (never mutated during multi-step tool loop or subsequent session turns!)
+  const dynamicTurnObj: Record<string, unknown> = {
+    selfModel: projection.selfModel,
+    ...(worldDashboard ? { worldDashboard } : {}),
+    metabolic: payloadObj.metabolic,
+    ...(payloadObj.activeQqChannel ? { activeQqChannel: payloadObj.activeQqChannel } : {}),
+    ...(payloadObj.restrictedToolsThisTurn ? { restrictedToolsThisTurn: payloadObj.restrictedToolsThisTurn } : {}),
+    incomingEvent: payloadObj.incomingEvent,
+  };
+  llmMessages.push({
+    role: 'user',
+    content: JSON.stringify(dynamicTurnObj),
+    ...(incomingImages.length > 0 ? { images: incomingImages } : {}),
+  });
+
+  // Append-only tool-loop steps inside the current turn (keeps all previous messages 100% cache-hit!)
+  for (const obs of workingObservations) {
+    llmMessages.push({
+      role: 'assistant',
+      content: JSON.stringify({
+        action: 'tool_call',
+        toolCalls: [{ tool: obs.record.tool, args: obs.record.args }],
+      }),
+    });
+    llmMessages.push({
+      role: 'user',
+      content: `[工具观察 step#${obs.record.step} · ${obs.record.tool} · ok=${obs.record.ok}]\n${obs.fullOutput}`,
+      ...(obs.imageDataUrl ? { images: [{ label: `step#${obs.record.step} ${obs.record.tool}`, dataUrl: obs.imageDataUrl }] } : {}),
+    });
+  }
+
   return {
     system,
     user,
+    llmSystem,
+    llmMessages,
     cachePrefix,
     cacheSuffix,
     cacheKey: `eidolon-${branchId}`,

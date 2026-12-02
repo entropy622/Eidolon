@@ -262,25 +262,42 @@ test('KV prompt cache optimization achieves >90% prefix reuse across alternating
     const ratio = computeLongestCommonPrefixRatio(`${b1.system}\n${b1.user}`, `${b2.system}\n${b2.user}`);
     assert.ok(ratio >= 0.9, `Expected >= 90% cross-turn prefix match, got ${(ratio * 100).toFixed(2)}%`);
 
-    // Verify Anthropic receives explicit ephemeral cacheControl breakpoints
+    // Verify Anthropic receives explicit ephemeral cacheControl breakpoint on historical session boundary (with top-level system per AI SDK v6)
+    const bWithHistory = buildCognitivePrompt({
+      ledger,
+      branchId: 'main',
+      event: { id: 't3', kind: 'user_message', text: '桌面消息 C', wallClockMs: now + 33_000 },
+      settings: ledger.getSettings(),
+      metabolic: met,
+      tools,
+      sessionHistory: [
+        ...b1.llmMessages,
+        { role: 'assistant', content: '{"reflection":"ok","action":"silent","message":""}' },
+      ],
+      frozenLlmSystem: b1.llmSystem,
+    });
     let seenAnthropicOpts = null;
     await generateTextCompatible(
       {
         model: {},
         spec: { provider: 'anthropic', model: 'claude-sonnet-4-5', temperature: 0.7, maxTokens: 0 },
-        system: b1.system,
-        prompt: b1.user,
-        cachePrefix: b1.cachePrefix,
-        cacheSuffix: b1.cacheSuffix,
-        cacheKey: b1.cacheKey,
+        system: bWithHistory.llmSystem,
+        prompt: bWithHistory.user,
+        messages: bWithHistory.llmMessages,
+        cachePrefix: bWithHistory.cachePrefix,
+        cacheSuffix: bWithHistory.cacheSuffix,
+        cacheKey: bWithHistory.cacheKey,
       },
       async (opts) => {
         seenAnthropicOpts = opts;
         return { text: 'ok', usage: {} };
       },
     );
-    assert.equal(seenAnthropicOpts.messages[0].providerOptions.anthropic.cacheControl.type, 'ephemeral');
-    assert.equal(seenAnthropicOpts.messages[1].content[0].providerOptions.anthropic.cacheControl.type, 'ephemeral');
+    assert.equal(seenAnthropicOpts.system, b1.llmSystem);
+    assert.equal(
+      seenAnthropicOpts.messages[seenAnthropicOpts.messages.length - 2].providerOptions.anthropic.cacheControl.type,
+      'ephemeral',
+    );
   } finally {
     ledger.close();
   }

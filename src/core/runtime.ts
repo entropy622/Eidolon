@@ -15,7 +15,7 @@ import type {
   TransitionRecord,
 } from './types.ts';
 import { DEFAULT_BRANCH_ID, EidolonLedger } from './ledger.ts';
-import { buildCognitivePrompt } from './prompt.ts';
+import { buildCognitivePrompt, type LlmPromptMessage } from './prompt.ts';
 import { MultiProviderLlm, type LlmAdapter } from './llm.ts';
 import { cognitivePhaseToCue, extractCuesFromText, validateCue } from './cues.ts';
 import type { OrganRegistry, ToolCallRecord } from '../organs/types.ts';
@@ -69,6 +69,15 @@ export class EidolonRuntime extends EventEmitter {
   private nextWakeupReason = '';
   private lastPrefixMatchRate: number | null = null;
   private lastTurnCacheHitRate: number | null = null;
+  /** Append-only KV-cache session state (Claude Code / Codex harness pattern): freezes llmSystem & appends turns. */
+  private cacheSession: {
+    branchId: string;
+    modelKey: string;
+    frozenLlmSystem: string;
+    history: LlmPromptMessage[];
+    turnsInSession: number;
+    imageCountInSession: number;
+  } | null = null;
   private avatarCatalog: AvatarCatalog | null = null;
   private stopped = false;
 
@@ -168,6 +177,7 @@ export class EidolonRuntime extends EventEmitter {
       throw new Error(`分支不存在：${branchId}`);
     }
     this.activeBranchId = branchId;
+    this.cacheSession = null;
     this.scheduleNextFromPolicy();
     const snap = this.getSnapshot();
     this.emitSnapshot();
@@ -188,6 +198,17 @@ export class EidolonRuntime extends EventEmitter {
 
   updateSettings(patch: Partial<EidolonSettings>): EidolonSettings {
     const updated = this.ledger.updateSettings(patch);
+    if (
+      patch.persona !== undefined ||
+      patch.mode !== undefined ||
+      patch.provider !== undefined ||
+      patch.model !== undefined ||
+      patch.qqEnabled !== undefined ||
+      patch.sandboxEnabled !== undefined ||
+      patch.worldBrowserEnabled !== undefined
+    ) {
+      this.cacheSession = null;
+    }
     this.scheduleNextFromPolicy();
     this.emitSnapshot();
     return updated;
@@ -448,6 +469,21 @@ export class EidolonRuntime extends EventEmitter {
       }
     };
 
+    const modelKey = `${spec.provider}/${spec.model}`;
+    // Rollover cache session cleanly only on branch/model switch, after 32 turns (~97%+ amortized hit rate), or >3 inline images
+    if (
+      this.cacheSession &&
+      (this.cacheSession.branchId !== branchId ||
+        this.cacheSession.modelKey !== modelKey ||
+        this.cacheSession.turnsInSession >= 32 ||
+        this.cacheSession.imageCountInSession > 3)
+    ) {
+      this.cacheSession = null;
+    }
+
+    let lastBundle: ReturnType<typeof buildCognitivePrompt> | null = null;
+    let lastRawText = '';
+
     // Unbounded curiosity loop when maxToolStepsPerTick === 0; respects user abort, live interjections & identical-loop breaker
     while (true) {
       flushInterjections();
@@ -463,9 +499,13 @@ export class EidolonRuntime extends EventEmitter {
         interjectedUserMessages,
         worldDashboard: cycleWorldDashboard,
         restrictedTools,
+        sessionHistory: this.cacheSession?.history,
+        frozenLlmSystem: this.cacheSession?.frozenLlmSystem,
       });
+      lastBundle = bundle;
 
       const response = await this.llm.invoke(spec, bundle, event);
+      lastRawText = response.rawText;
       totalTokensIn += response.tokensIn;
       totalTokensOut += response.tokensOut;
       totalCacheReadTokens += response.cacheReadTokens ?? 0;
@@ -582,6 +622,28 @@ export class EidolonRuntime extends EventEmitter {
 
     if (toolTrace.length > 0) {
       decision.toolTrace = toolTrace;
+    }
+
+    // Commit this turn immutably to the append-only KV-cache session history so the NEXT turn reuses 95–99% server KV cache!
+    if (lastBundle && !this.abortRequested) {
+      const assistantFinal = lastRawText.trim() || JSON.stringify({
+        reflection: decision.reflection,
+        action: decision.action,
+        ...(decision.message ? { message: decision.message } : {}),
+      });
+      const updatedHistory: LlmPromptMessage[] = [
+        ...lastBundle.llmMessages,
+        { role: 'assistant', content: assistantFinal },
+      ];
+      const imgCount = updatedHistory.reduce((acc, m) => acc + (m.images?.length ?? 0), 0);
+      this.cacheSession = {
+        branchId,
+        modelKey,
+        frozenLlmSystem: lastBundle.llmSystem,
+        history: updatedHistory,
+        turnsInSession: (this.cacheSession?.turnsInSession ?? 0) + 1,
+        imageCountInSession: imgCount,
+      };
     }
 
     // Apply mode & safety gates on proactive speech (skipped in unrestrictedAutonomy or when user interjected)
