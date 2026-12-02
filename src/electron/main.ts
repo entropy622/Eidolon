@@ -491,7 +491,7 @@ runtime.on('error', (err) => {
 });
 
 const qqCoalescer = new QqChannelCoalescer({
-  groupDelayMs: 2500,
+  groupDelayMs: 4000,
   directDelayMs: 700,
   maxBatchSize: 6,
   resolveMeta: (item) => {

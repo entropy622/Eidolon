@@ -260,7 +260,8 @@ test('QQ multi-group isolation separates channel buffers, coalesces same-group b
       metabolic: ledger.getMetabolicSnapshot('main', now + 1000),
       tools: registry.listTools(),
     });
-    assert.match(bundle.system, /QQ 多群与私聊严格防串台守则/);
+    assert.match(bundle.system, /QQ 多群与私聊防串台/);
+    assert.match(bundle.system, /不必每句群聊都回复/);
     const payload = JSON.parse(bundle.user);
     assert.equal(payload.activeQqChannel.targetId, '222');
     assert.equal(payload.activeQqChannel.channelName, '技术交流群');

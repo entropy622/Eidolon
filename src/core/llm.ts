@@ -767,7 +767,9 @@ export async function generateTextCompatible(
   let includeMaxTokens = Boolean(input.maxOutputTokens && input.maxOutputTokens > 0);
   let includeSystem = Boolean(input.system);
   let includeImages = Boolean(input.images && input.images.length > 0);
-  let includeProviderCache = preset.sdk === 'anthropic' || (preset.sdk === 'openai' && Boolean(input.cacheKey));
+  let includeProviderCache =
+    preset.sdk === 'anthropic' ||
+    ((preset.sdk === 'openai' || preset.sdk === 'openai-compatible') && Boolean(input.cacheKey));
 
   for (let attempt = 0; attempt < 6; attempt++) {
     const effectivePrompt =
@@ -787,6 +789,13 @@ export async function generateTextCompatible(
 
     if (includeProviderCache && preset.sdk === 'openai' && input.cacheKey) {
       opts.providerOptions = { openai: { promptCacheKey: input.cacheKey } };
+    } else if (includeProviderCache && preset.sdk === 'openai-compatible' && input.cacheKey) {
+      opts.providerOptions = {
+        [preset.id]: {
+          user: input.cacheKey,
+          prompt_cache_key: input.cacheKey,
+        },
+      };
     }
 
     if (includeProviderCache && preset.sdk === 'anthropic' && includeSystem && input.system) {
