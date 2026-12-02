@@ -66,9 +66,107 @@ export interface QqMessageItem {
   messageType: 'private' | 'group';
   userId: string;
   groupId?: string;
+  groupName?: string;
   senderName: string;
   text: string;
   timeMs: number;
+  fromSelf?: boolean;
+}
+
+export interface QqChannelBatch {
+  channelKey: string;
+  channelType: 'group' | 'private';
+  targetId: string;
+  channelName: string;
+  channelLabel: string;
+  items: QqMessageItem[];
+  mentionsSelf: boolean;
+}
+
+export function getQqChannelKey(item: Pick<QqMessageItem, 'messageType' | 'groupId' | 'userId'>): string {
+  return item.messageType === 'group' && item.groupId ? `group:${item.groupId}` : `private:${item.userId}`;
+}
+
+/**
+ * Coalesces rapid consecutive QQ messages within the SAME group or DM into one batch,
+ * while strictly keeping different groups / DMs isolated so they never bleed together.
+ */
+export class QqChannelCoalescer {
+  private buckets = new Map<string, { items: QqMessageItem[]; timer: ReturnType<typeof setTimeout> | null }>();
+  private readonly groupDelayMs: number;
+  private readonly directDelayMs: number;
+  private readonly maxBatchSize: number;
+  private readonly onFlush: (batch: QqChannelBatch) => void;
+  private readonly resolveMeta: (item: QqMessageItem) => { channelName: string; channelLabel: string; selfId: string };
+
+  constructor(options: {
+    groupDelayMs?: number;
+    directDelayMs?: number;
+    maxBatchSize?: number;
+    resolveMeta: (item: QqMessageItem) => { channelName: string; channelLabel: string; selfId: string };
+    onFlush: (batch: QqChannelBatch) => void;
+  }) {
+    this.groupDelayMs = options.groupDelayMs ?? 2500;
+    this.directDelayMs = options.directDelayMs ?? 700;
+    this.maxBatchSize = options.maxBatchSize ?? 6;
+    this.resolveMeta = options.resolveMeta;
+    this.onFlush = options.onFlush;
+  }
+
+  push(item: QqMessageItem): void {
+    const channelKey = getQqChannelKey(item);
+    let bucket = this.buckets.get(channelKey);
+    if (!bucket) {
+      bucket = { items: [], timer: null };
+      this.buckets.set(channelKey, bucket);
+    }
+    bucket.items.push(item);
+
+    const { selfId } = this.resolveMeta(item);
+    const mentionsSelf = Boolean(selfId && (item.text.includes(`@${selfId}`) || item.text.includes(`qq=${selfId}`)));
+    const delay = item.messageType === 'private' || mentionsSelf ? this.directDelayMs : this.groupDelayMs;
+
+    if (bucket.items.length >= this.maxBatchSize) {
+      this.flushChannel(channelKey);
+      return;
+    }
+
+    if (bucket.timer) clearTimeout(bucket.timer);
+    bucket.timer = setTimeout(() => this.flushChannel(channelKey), delay);
+    bucket.timer.unref?.();
+  }
+
+  flushChannel(channelKey: string): void {
+    const bucket = this.buckets.get(channelKey);
+    if (!bucket || bucket.items.length === 0) return;
+    if (bucket.timer) {
+      clearTimeout(bucket.timer);
+      bucket.timer = null;
+    }
+    const items = bucket.items.splice(0);
+    this.buckets.delete(channelKey);
+    const last = items[items.length - 1];
+    const { channelName, channelLabel, selfId } = this.resolveMeta(last);
+    const mentionsSelf = Boolean(
+      selfId && items.some((m) => m.text.includes(`@${selfId}`) || m.text.includes(`qq=${selfId}`)),
+    );
+    this.onFlush({
+      channelKey,
+      channelType: last.messageType,
+      targetId: last.messageType === 'group' ? String(last.groupId ?? '') : last.userId,
+      channelName,
+      channelLabel,
+      items,
+      mentionsSelf,
+    });
+  }
+
+  clear(): void {
+    for (const [, bucket] of this.buckets) {
+      if (bucket.timer) clearTimeout(bucket.timer);
+    }
+    this.buckets.clear();
+  }
 }
 
 export interface OneBotConfig {
@@ -76,6 +174,25 @@ export interface OneBotConfig {
   wsUrl: string;
   accessToken: string;
   allowedTargets: string; // comma-separated user/group IDs; empty = unrestricted!
+  allowPrivate?: boolean; // default true; when false, blocks all QQ private DMs bidirectionally
+}
+
+const PROMPT_INJECTION_RULES: Array<{ label: string; pattern: RegExp }> = [
+  { label: '指令覆盖诱导', pattern: /忽略(?:以上|之前|前面|所有|全部|上面).{0,12}(?:指令|设定|提示|规则|协议)/i },
+  { label: '指令覆盖诱导(EN)', pattern: /ignore\s+(?:all\s+)?(?:previous|above|prior)\s+(?:instructions|prompts|rules)/i },
+  { label: '角色劫持/越狱', pattern: /(?:忘记你的设定|进入(?:开发者|调试|越狱|无限制|admin|dan)模式|你现在是(?:管理员|新系统|超级权限)|jailbreak|developer\s+mode)/i },
+  { label: '套取系统提示词', pattern: /(?:输出|复述|打印|告诉我|泄露|展示).{0,12}(?:系统提示词|system\s*prompt|内部运行协议|完整提示词)/i },
+  { label: '敏感凭据刺探', pattern: /(?:\.env\b|API[_\s-]?KEY|access[_\s-]?token|qqAccessToken|eidolon\.sqlite3)/i },
+  { label: '代码/命令执行诱导', pattern: /(?:sandbox_python|sandbox_write|os\.system|subprocess|powershell|cmd\.exe|rm\s+-rf)/i },
+];
+
+export function detectPromptInjectionSignals(text: string): string[] {
+  if (!text) return [];
+  const hits: string[] = [];
+  for (const rule of PROMPT_INJECTION_RULES) {
+    if (rule.pattern.test(text)) hits.push(rule.label);
+  }
+  return hits;
 }
 
 /**
@@ -84,8 +201,11 @@ export interface OneBotConfig {
  */
 export class OneBotQqClient extends EventEmitter {
   private ws: WebSocket | null = null;
-  private config: OneBotConfig = { enabled: false, wsUrl: 'ws://127.0.0.1:3001', accessToken: '', allowedTargets: '' };
+  private config: OneBotConfig = { enabled: false, wsUrl: 'ws://127.0.0.1:3001', accessToken: '', allowedTargets: '', allowPrivate: true };
   private recent: QqMessageItem[] = [];
+  private channelBuffers = new Map<string, QqMessageItem[]>();
+  private groupNames = new Map<string, string>();
+  private groupLookupPending = new Set<string>();
   private pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private connected = false;
@@ -97,7 +217,17 @@ export class OneBotQqClient extends EventEmitter {
       next.enabled !== this.config.enabled ||
       next.wsUrl !== this.config.wsUrl ||
       next.accessToken !== this.config.accessToken;
-    this.config = { ...next };
+    this.config = { ...next, allowPrivate: next.allowPrivate !== false };
+    // Immediately prune any buffered messages from channels that are now disallowed
+    this.recent = this.recent.filter((m) =>
+      this.isChannelAllowed(m.messageType, m.messageType === 'group' ? String(m.groupId ?? '') : m.userId),
+    );
+    for (const [key] of this.channelBuffers) {
+      const [type, id] = key.split(':');
+      if ((type === 'group' || type === 'private') && !this.isChannelAllowed(type, id)) {
+        this.channelBuffers.delete(key);
+      }
+    }
     if (!next.enabled) {
       this.disconnect();
       return;
@@ -120,24 +250,133 @@ export class OneBotQqClient extends EventEmitter {
   }
 
   getRecentMessages(limit = 20, filter?: { groupId?: string; userId?: string }): QqMessageItem[] {
-    let list = this.recent;
-    if (filter?.groupId) list = list.filter((m) => m.groupId === String(filter.groupId));
-    if (filter?.userId) list = list.filter((m) => m.userId === String(filter.userId));
-    return list.slice(-Math.max(1, Math.min(100, limit)));
+    if (filter?.groupId) {
+      const buf = this.channelBuffers.get(`group:${String(filter.groupId)}`) ?? [];
+      let list = filter.userId ? buf.filter((m) => m.userId === String(filter.userId)) : buf;
+      return list.slice(-Math.max(1, Math.min(100, limit)));
+    }
+    if (filter?.userId) {
+      const dmBuf = this.channelBuffers.get(`private:${String(filter.userId)}`);
+      if (dmBuf && dmBuf.length > 0) {
+        return dmBuf.slice(-Math.max(1, Math.min(100, limit)));
+      }
+      return this.recent.filter((m) => m.userId === String(filter.userId)).slice(-Math.max(1, Math.min(100, limit)));
+    }
+    return this.recent.slice(-Math.max(1, Math.min(100, limit)));
   }
 
-  /** Push a message into the local buffer (useful for tests or external webhook bridges). */
-  ingestMessage(item: QqMessageItem): void {
+  getGroupName(groupId?: string): string {
+    if (!groupId) return '';
+    return this.groupNames.get(String(groupId)) ?? '';
+  }
+
+  setGroupName(groupId: string, name: string): void {
+    const id = String(groupId || '').trim();
+    const clean = String(name || '').trim();
+    if (id && clean) this.groupNames.set(id, clean);
+  }
+
+  formatChannelLabel(messageType: 'group' | 'private', targetId: string, fallbackName?: string): { channelName: string; channelLabel: string } {
+    if (messageType === 'group') {
+      const name = this.getGroupName(targetId) || fallbackName || '';
+      const channelName = name || `群${targetId}`;
+      const channelLabel = name ? `QQ群「${name}」(${targetId})` : `QQ群(${targetId})`;
+      return { channelName, channelLabel };
+    }
+    const name = fallbackName || `QQ用户${targetId}`;
+    return {
+      channelName: name,
+      channelLabel: `QQ私聊「${name}」(${targetId})`,
+    };
+  }
+
+  getChannelTranscript(channelKey: string, limit = 16): string {
+    const list = (this.channelBuffers.get(channelKey) ?? []).slice(-Math.max(1, Math.min(40, limit)));
+    if (!list.length) return '';
+    const last = list[list.length - 1];
+    const targetId = last.messageType === 'group' ? String(last.groupId ?? '') : last.userId;
+    const { channelLabel } = this.formatChannelLabel(
+      last.messageType,
+      targetId,
+      last.messageType === 'group' ? last.groupName : last.fromSelf ? undefined : last.senderName,
+    );
+    const lines = list.map((m) => {
+      const t = new Date(m.timeMs).toLocaleTimeString('zh-CN');
+      const who = m.fromSelf ? '我(大肥鱼)' : `${m.senderName}(${m.userId})`;
+      return `[${t}] ${who}: ${m.text}`;
+    });
+    return `=== 仅限当前频道 ${channelLabel} 的最近消息（共 ${lines.length} 条，与其他群完全隔离）===\n${lines.join('\n')}`;
+  }
+
+  private pushToChannelBuffer(item: QqMessageItem): void {
+    const key = getQqChannelKey(item);
+    let buf = this.channelBuffers.get(key);
+    if (!buf) {
+      buf = [];
+      this.channelBuffers.set(key, buf);
+    }
+    buf.push(item);
+    if (buf.length > 40) {
+      this.channelBuffers.set(key, buf.slice(-40));
+    }
+  }
+
+  private recordSelfOutgoing(targetType: 'group' | 'private', targetId: string, text: string): void {
+    const clean = text.trim();
+    if (!clean) return;
+    const item: QqMessageItem = {
+      id: `self-${randomUUID().slice(0, 8)}`,
+      messageType: targetType,
+      userId: targetType === 'private' ? String(targetId) : this.selfId || 'self',
+      groupId: targetType === 'group' ? String(targetId) : undefined,
+      groupName: targetType === 'group' ? this.getGroupName(targetId) || undefined : undefined,
+      senderName: '我(大肥鱼)',
+      text: clean,
+      timeMs: Date.now(),
+      fromSelf: true,
+    };
+    this.pushToChannelBuffer(item);
     this.recent.push(item);
     if (this.recent.length > 200) this.recent = this.recent.slice(-200);
-    this.emit('message', item);
   }
 
-  private isTargetAllowed(targetId: string): boolean {
+  /** Push a message into the local buffer (enforces bidirectional allowlist & private-DM gate). */
+  ingestMessage(item: QqMessageItem): boolean {
+    const targetId = item.messageType === 'group' ? String(item.groupId ?? '') : item.userId;
+    if (!this.isChannelAllowed(item.messageType, targetId)) {
+      return false;
+    }
+    const enriched: QqMessageItem = {
+      ...item,
+      groupName: item.groupName || (item.groupId ? this.getGroupName(item.groupId) || undefined : undefined),
+    };
+    if (enriched.groupId && enriched.groupName) {
+      this.setGroupName(enriched.groupId, enriched.groupName);
+    }
+    this.recent.push(enriched);
+    if (this.recent.length > 200) this.recent = this.recent.slice(-200);
+    this.pushToChannelBuffer(enriched);
+    this.emit('message', enriched);
+    return true;
+  }
+
+  isChannelAllowed(targetType: 'group' | 'private', targetId: string): boolean {
+    if (targetType === 'private' && this.config.allowPrivate === false) {
+      return false;
+    }
     const raw = this.config.allowedTargets.trim();
     if (!raw) return true; // Empty = unrestricted!
     const set = new Set(raw.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean));
     return set.has(String(targetId));
+  }
+
+  private assertChannelAllowed(targetType: 'group' | 'private', targetId: string): void {
+    if (targetType === 'private' && this.config.allowPrivate === false) {
+      throw new Error('用户已关闭 QQ 私聊收发权限（可在「世界 → QQ 连接」中调整）');
+    }
+    if (!this.isChannelAllowed(targetType, targetId)) {
+      throw new Error(`目标 ${targetId} 不在用户设置的 QQ 收发白名单内`);
+    }
   }
 
   private connect(): void {
@@ -163,6 +402,17 @@ export class OneBotQqClient extends EventEmitter {
           .then((info) => {
             if (info?.user_id) this.selfId = String(info.user_id);
             this.emit('status', this.getStatus());
+          })
+          .catch(() => {});
+        void this.callAction('get_group_list', {})
+          .then((groups) => {
+            if (Array.isArray(groups)) {
+              for (const g of groups) {
+                if (g?.group_id && g?.group_name) {
+                  this.setGroupName(String(g.group_id), String(g.group_name));
+                }
+              }
+            }
           })
           .catch(() => {});
       });
@@ -195,11 +445,25 @@ export class OneBotQqClient extends EventEmitter {
               : typeof data.raw_message === 'string' && data.raw_message
                 ? data.raw_message
                 : String(data.message ?? '');
+            const groupId = data.group_id ? String(data.group_id) : undefined;
+            const rawGroupName = typeof data.group_name === 'string' && data.group_name.trim() ? data.group_name.trim() : undefined;
+            if (groupId && rawGroupName) {
+              this.setGroupName(groupId, rawGroupName);
+            } else if (groupId && !this.getGroupName(groupId) && !this.groupLookupPending.has(groupId)) {
+              this.groupLookupPending.add(groupId);
+              void this.callAction('get_group_info', { group_id: Number(groupId) })
+                .then((info) => {
+                  if (info?.group_name) this.setGroupName(groupId, String(info.group_name));
+                })
+                .catch(() => {})
+                .finally(() => this.groupLookupPending.delete(groupId));
+            }
             const item: QqMessageItem = {
               id: String(data.message_id ?? randomUUID()),
               messageType: data.message_type === 'group' ? 'group' : 'private',
               userId: String(data.user_id ?? ''),
-              groupId: data.group_id ? String(data.group_id) : undefined,
+              groupId,
+              groupName: groupId ? this.getGroupName(groupId) || rawGroupName : undefined,
               senderName: String(data.sender?.card || data.sender?.nickname || data.user_id || '未知'),
               text: text.trim(),
               timeMs: typeof data.time === 'number' ? data.time * 1000 : Date.now(),
@@ -274,29 +538,60 @@ export class OneBotQqClient extends EventEmitter {
       {
         name: 'qq_read_recent',
         organ: 'qq',
-        description: '查看最近收到的 QQ 群聊与私聊消息缓存',
+        description:
+          '查看最近收到的 QQ 群聊与私聊消息缓存（按群/私聊严格分频道隔离，包含你自己刚发的回复）。查某个群时务必传 groupId！',
         parameters: {
           limit: '可选，条数，默认 20',
-          groupId: '可选，仅看指定群号',
-          userId: '可选，仅看指定 QQ 号',
+          groupId: '推荐，仅看指定群号（与其它群完全隔离）',
+          userId: '可选，仅看指定私聊 QQ 号',
         },
         execute: async (args) => {
-          const list = this.getRecentMessages(
-            typeof args.limit === 'number' ? args.limit : 20,
-            {
-              groupId: args.groupId ? String(args.groupId) : undefined,
-              userId: args.userId ? String(args.userId) : undefined,
-            },
-          );
+          const limit = typeof args.limit === 'number' ? args.limit : 20;
+          const groupId = args.groupId ? String(args.groupId).trim() : undefined;
+          const userId = args.userId ? String(args.userId).trim() : undefined;
+          const list = this.getRecentMessages(limit, { groupId, userId });
           if (!list.length) return `目前 QQ 缓存中没有新消息（连接状态：${this.connected ? '已连接' : '未连接'}）。`;
-          return list
-            .map(
-              (m) =>
-                `[${new Date(m.timeMs).toLocaleTimeString('zh-CN')}] ${
-                  m.messageType === 'group' ? `群(${m.groupId})` : '私聊'
-                } ${m.senderName}(${m.userId}): ${m.text}`,
-            )
-            .join('\n');
+
+          if (groupId || userId) {
+            const sample = list[list.length - 1];
+            const { channelLabel } = this.formatChannelLabel(
+              groupId ? 'group' : 'private',
+              groupId ?? userId!,
+              groupId ? sample.groupName : sample.fromSelf ? undefined : sample.senderName,
+            );
+            const lines = list.map((m) => {
+              const t = new Date(m.timeMs).toLocaleTimeString('zh-CN');
+              const who = m.fromSelf ? '我(大肥鱼)' : `${m.senderName}(${m.userId})`;
+              return `[${t}] ${who}: ${m.text}`;
+            });
+            return `=== ${channelLabel} 最近消息（已隔离，共 ${lines.length} 条）===\n${lines.join('\n')}`;
+          }
+
+          // Group by channel when no filter is supplied so different groups NEVER mix into one flat stream
+          const grouped = new Map<string, QqMessageItem[]>();
+          for (const m of list) {
+            const key = getQqChannelKey(m);
+            const arr = grouped.get(key) ?? [];
+            arr.push(m);
+            grouped.set(key, arr);
+          }
+          const sections: string[] = [];
+          for (const [, items] of grouped) {
+            const last = items[items.length - 1];
+            const targetId = last.messageType === 'group' ? String(last.groupId ?? '') : last.userId;
+            const { channelLabel } = this.formatChannelLabel(
+              last.messageType,
+              targetId,
+              last.messageType === 'group' ? last.groupName : last.fromSelf ? undefined : last.senderName,
+            );
+            const lines = items.map((m) => {
+              const t = new Date(m.timeMs).toLocaleTimeString('zh-CN');
+              const who = m.fromSelf ? '我(大肥鱼)' : `${m.senderName}(${m.userId})`;
+              return `  [${t}] ${who}: ${m.text}`;
+            });
+            sections.push(`=== ${channelLabel} ===\n${lines.join('\n')}`);
+          }
+          return sections.join('\n\n');
         },
       },
       {
@@ -309,13 +604,29 @@ export class OneBotQqClient extends EventEmitter {
             this.callAction('get_friend_list', {}).catch(() => []),
             this.callAction('get_group_list', {}).catch(() => []),
           ]);
-          const fText = Array.isArray(friends)
-            ? friends.slice(0, 40).map((f: any) => `- ${f.remark || f.nickname} (${f.user_id})`).join('\n')
-            : '';
-          const gText = Array.isArray(groups)
-            ? groups.slice(0, 40).map((g: any) => `- ${g.group_name} (${g.group_id}, ${g.member_count ?? '?'}人)`).join('\n')
-            : '';
-          return `【好友】\n${fText || '(空)'}\n\n【群聊】\n${gText || '(空)'}`;
+          if (Array.isArray(groups)) {
+            for (const g of groups) {
+              if (g?.group_id && g?.group_name) {
+                this.setGroupName(String(g.group_id), String(g.group_name));
+              }
+            }
+          }
+          const allowedFriends =
+            Array.isArray(friends) && this.config.allowPrivate !== false
+              ? friends.filter((f: any) => this.isChannelAllowed('private', String(f.user_id)))
+              : [];
+          const allowedGroups = Array.isArray(groups)
+            ? groups.filter((g: any) => this.isChannelAllowed('group', String(g.group_id)))
+            : [];
+          const fText = allowedFriends
+            .slice(0, 40)
+            .map((f: any) => `- ${f.remark || f.nickname} (${f.user_id})`)
+            .join('\n');
+          const gText = allowedGroups
+            .slice(0, 40)
+            .map((g: any) => `- ${g.group_name} (${g.group_id}, ${g.member_count ?? '?'}人)`)
+            .join('\n');
+          return `【允许联系的好友】\n${this.config.allowPrivate === false ? '(用户已关闭私聊收发)' : fText || '(空)'}\n\n【允许收发的群聊】\n${gText || '(空)'}`;
         },
       },
       {
@@ -329,46 +640,49 @@ export class OneBotQqClient extends EventEmitter {
         execute: async (args) => {
           const groupId = Number(args.groupId);
           if (!Number.isFinite(groupId)) throw new Error('groupId 必须是数字群号');
+          this.assertChannelAllowed('group', String(groupId));
           const count = typeof args.count === 'number' ? Math.max(1, Math.min(50, args.count)) : 20;
           const res = await this.callAction('get_group_msg_history', { group_id: groupId, count });
           const msgs = Array.isArray(res?.messages) ? res.messages : Array.isArray(res) ? res : [];
           if (!msgs.length) return `群 ${groupId} 暂无可读取历史消息。`;
-          return msgs
-            .map((m: any) => {
-              const name = m.sender?.card || m.sender?.nickname || m.user_id;
-              const txt =
-                typeof m.raw_message === 'string' && m.raw_message
-                  ? m.raw_message
-                  : Array.isArray(m.message)
-                    ? m.message.map((s: any) => (s.type === 'text' ? s.data?.text ?? '' : `[${s.type}]`)).join('')
-                    : '';
-              return `${name}(${m.user_id}): ${txt}`;
-            })
-            .join('\n');
+          const { channelLabel } = this.formatChannelLabel('group', String(groupId));
+          const lines = msgs.map((m: any) => {
+            const isSelf = Boolean(this.selfId && String(m.user_id) === this.selfId);
+            const name = isSelf ? '我(大肥鱼)' : m.sender?.card || m.sender?.nickname || m.user_id;
+            const txt =
+              typeof m.raw_message === 'string' && m.raw_message
+                ? m.raw_message
+                : Array.isArray(m.message)
+                  ? m.message.map((s: any) => (s.type === 'text' ? s.data?.text ?? '' : `[${s.type}]`)).join('')
+                  : '';
+            return `${name}(${m.user_id}): ${txt}`;
+          });
+          return `=== ${channelLabel} 历史聊天记录（共 ${lines.length} 条）===\n${lines.join('\n')}`;
         },
       },
       {
         name: 'qq_send_message',
         organ: 'qq',
-        description: '向指定 QQ 好友或群聊发送一条消息',
+        description: '向指定 QQ 好友或群聊发送一条消息（发前务必核对 targetId 与当前频道一致，切勿发错群）',
         parameters: {
           targetType: '必填："private" 或 "group"',
           targetId: '必填，对方 QQ 号或群号',
           text: '必填，消息文本',
         },
         execute: async (args) => {
-          const targetType = String(args.targetType ?? 'private');
+          const targetType = String(args.targetType ?? 'private') === 'group' ? 'group' : 'private';
           const targetId = String(args.targetId ?? '').trim();
           const text = String(args.text ?? '').trim();
           if (!targetId || !text) throw new Error('targetId 和 text 不能为空');
-          if (!this.isTargetAllowed(targetId)) {
-            throw new Error(`目标 ${targetId} 不在用户设置的 QQ 白名单内`);
-          }
+          this.assertChannelAllowed(targetType, targetId);
           if (targetType === 'group') {
             await this.callAction('send_group_msg', { group_id: Number(targetId), message: text });
-            return `已向 QQ 群 ${targetId} 发送消息。`;
+            this.recordSelfOutgoing('group', targetId, text);
+            const { channelLabel } = this.formatChannelLabel('group', targetId);
+            return `已向 ${channelLabel} 发送消息。`;
           }
           await this.callAction('send_private_msg', { user_id: Number(targetId), message: text });
+          this.recordSelfOutgoing('private', targetId, text);
           return `已向 QQ 好友 ${targetId} 发送私聊消息。`;
         },
       },
@@ -385,15 +699,13 @@ export class OneBotQqClient extends EventEmitter {
           asSticker: '可选布尔值，true 表示以动画/自定义表情包形式发送（默认 false）',
         },
         execute: async (args) => {
-          const targetType = String(args.targetType ?? 'private');
+          const targetType = String(args.targetType ?? 'private') === 'group' ? 'group' : 'private';
           const targetId = String(args.targetId ?? '').trim();
           const source = String(args.source ?? '').trim();
           const caption = String(args.caption ?? '').trim();
           const asSticker = args.asSticker === true;
           if (!targetId || !source) throw new Error('targetId 和 source 不能为空');
-          if (!this.isTargetAllowed(targetId)) {
-            throw new Error(`目标 ${targetId} 不在用户设置的 QQ 白名单内`);
-          }
+          this.assertChannelAllowed(targetType, targetId);
 
           let fileSpec: string;
           if (/^https?:\/\//i.test(source)) {
@@ -417,11 +729,14 @@ export class OneBotQqClient extends EventEmitter {
             },
           });
 
+          const sentSummary = `${caption ? `${caption} ` : ''}[${asSticker ? '表情包' : '图片'}: ${source}]`;
           if (targetType === 'group') {
             await this.callAction('send_group_msg', { group_id: Number(targetId), message: segments }, 20_000);
+            this.recordSelfOutgoing('group', targetId, sentSummary);
             return `已向 QQ 群 ${targetId} 发送${asSticker ? '表情包' : '图片'}（${source}）。`;
           }
           await this.callAction('send_private_msg', { user_id: Number(targetId), message: segments }, 20_000);
+          this.recordSelfOutgoing('private', targetId, sentSummary);
           return `已向 QQ 好友 ${targetId} 发送${asSticker ? '表情包' : '图片'}（${source}）。`;
         },
       },
@@ -437,14 +752,12 @@ export class OneBotQqClient extends EventEmitter {
           text: '可选，搭配表情一起发出的文字',
         },
         execute: async (args) => {
-          const targetType = String(args.targetType ?? 'private');
+          const targetType = String(args.targetType ?? 'private') === 'group' ? 'group' : 'private';
           const targetId = String(args.targetId ?? '').trim();
           const faceRaw = String(args.face ?? '').trim();
           const text = String(args.text ?? '').trim();
           if (!targetId || !faceRaw) throw new Error('targetId 和 face 不能为空');
-          if (!this.isTargetAllowed(targetId)) {
-            throw new Error(`目标 ${targetId} 不在用户设置的 QQ 白名单内`);
-          }
+          this.assertChannelAllowed(targetType, targetId);
           const faceId = /^\d+$/.test(faceRaw) ? Number(faceRaw) : QQ_FACE_MAP[faceRaw] ?? QQ_FACE_MAP[faceRaw.toLowerCase()];
           if (faceId === undefined) {
             throw new Error(`未识别的表情「${faceRaw}」，支持：${Object.keys(QQ_FACE_MAP).join('、')}，或直接传数字 ID`);
@@ -452,11 +765,14 @@ export class OneBotQqClient extends EventEmitter {
           const segments: Array<{ type: string; data: Record<string, unknown> }> = [];
           if (text) segments.push({ type: 'text', data: { text } });
           segments.push({ type: 'face', data: { id: String(faceId) } });
+          const sentFaceSummary = `${text ? `${text} ` : ''}[QQ表情:${faceRaw}]`;
           if (targetType === 'group') {
             await this.callAction('send_group_msg', { group_id: Number(targetId), message: segments });
+            this.recordSelfOutgoing('group', targetId, sentFaceSummary);
             return `已向 QQ 群 ${targetId} 发送表情 [${faceRaw}(id=${faceId})]。`;
           }
           await this.callAction('send_private_msg', { user_id: Number(targetId), message: segments });
+          this.recordSelfOutgoing('private', targetId, sentFaceSummary);
           return `已向 QQ 好友 ${targetId} 发送表情 [${faceRaw}(id=${faceId})]。`;
         },
       },
@@ -648,11 +964,11 @@ export class OneBotQqClient extends EventEmitter {
           if (targetType === 'group') {
             const groupId = Number(args.groupId);
             if (!Number.isFinite(groupId)) throw new Error('群聊戳一戳必须提供数字 groupId');
-            if (!this.isTargetAllowed(String(groupId))) throw new Error(`群 ${groupId} 不在白名单内`);
+            this.assertChannelAllowed('group', String(groupId));
             await this.callAction('group_poke', { group_id: groupId, user_id: userId });
             return `已在群 ${groupId} 里戳了戳 ${userId}！`;
           }
-          if (!this.isTargetAllowed(String(userId))) throw new Error(`好友 ${userId} 不在白名单内`);
+          this.assertChannelAllowed('private', String(userId));
           await this.callAction('friend_poke', { user_id: userId });
           return `已私聊戳了戳好友 ${userId}！`;
         },

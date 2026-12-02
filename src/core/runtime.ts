@@ -37,6 +37,13 @@ export interface EidolonRuntimeOptions {
  * voluntary silence, child-first unrestricted autonomy by default (and formal bounded
  * mode for controlled 4-group experiments), periodic sleep consolidation, and Live2D cues.
  */
+const EXTERNAL_BLOCKED_TOOLS = new Set([
+  'sandbox_python',
+  'sandbox_write',
+  'sandbox_download_file',
+  'memory_forget',
+]);
+
 export class EidolonRuntime extends EventEmitter {
   readonly ledger: EidolonLedger;
   private llm: LlmAdapter;
@@ -237,6 +244,46 @@ export class EidolonRuntime extends EventEmitter {
     if (event.kind === 'user_message' || event.kind === 'external_signal' || event.kind === 'manual_wake') {
       this.clearTimer();
     }
+    // Coalesce queued external_signal events from the SAME QQ channel so fast group chat never piles up stale ticks
+    const channelKey =
+      event.kind === 'external_signal' && typeof event.metadata?.channelKey === 'string'
+        ? event.metadata.channelKey
+        : '';
+    if (channelKey) {
+      const existing = this.queue.find(
+        (q) => q.event.kind === 'external_signal' && q.event.metadata?.channelKey === channelKey,
+      );
+      if (existing) {
+        const prevMeta = (existing.event.metadata ?? {}) as Record<string, unknown>;
+        const nextMeta = (event.metadata ?? {}) as Record<string, unknown>;
+        const prevMsgs = Array.isArray(prevMeta.newMessages) ? prevMeta.newMessages : [];
+        const nextMsgs = Array.isArray(nextMeta.newMessages) ? nextMeta.newMessages : [];
+        const mergedText = `${existing.event.text}\n${event.text}`.slice(-4000);
+        existing.event = {
+          ...existing.event,
+          text: mergedText,
+          wallClockMs: Math.max(existing.event.wallClockMs, event.wallClockMs),
+          metadata: {
+            ...prevMeta,
+            ...nextMeta,
+            mentionsSelf: Boolean(prevMeta.mentionsSelf || nextMeta.mentionsSelf),
+            newMessages: [...prevMsgs, ...nextMsgs].slice(-16),
+          },
+        };
+        return new Promise((resolve, reject) => {
+          const origResolve = existing.resolve;
+          const origReject = existing.reject;
+          existing.resolve = (rec) => {
+            origResolve(rec);
+            resolve(rec);
+          };
+          existing.reject = (err) => {
+            origReject(err);
+            reject(err);
+          };
+        });
+      }
+    }
     return new Promise((resolve, reject) => {
       this.queue.push({ event, resolve, reject });
       void this.drainQueue();
@@ -344,7 +391,10 @@ export class EidolonRuntime extends EventEmitter {
       this.emit('chat_message', userMsg);
     }
 
-    const availableTools = this.organs?.listTools() ?? [];
+    const isExternalSignal = event.kind === 'external_signal';
+    const availableTools = (this.organs?.listTools() ?? []).filter(
+      (t) => !(isExternalSignal && EXTERNAL_BLOCKED_TOOLS.has(t.name)),
+    );
     const workingObservations: Array<{ record: ToolCallRecord; fullOutput: string; imageDataUrl?: string }> = [];
     const interjectedUserMessages: Array<{ text: string; wallClockMs: number }> = [];
     const toolTrace: ToolCallRecord[] = [];
@@ -458,7 +508,15 @@ export class EidolonRuntime extends EventEmitter {
         this.emit('tool_activity', { step, tool: req.tool, status: 'running', args: req.args ?? {} });
         this.emitSnapshot();
 
-        const exec = await this.organs.execute(req.tool, req.args ?? {});
+        const exec =
+          isExternalSignal && EXTERNAL_BLOCKED_TOOLS.has(req.tool)
+            ? {
+                ok: false,
+                organ: 'sandbox' as const,
+                output: `安全策略拦截：外部消息触发期间禁止调用高危本地工具 ${req.tool}（防提示词注入）。`,
+                durationMs: 0,
+              }
+            : await this.organs.execute(req.tool, req.args ?? {});
         const rec: ToolCallRecord = {
           step,
           tool: req.tool,

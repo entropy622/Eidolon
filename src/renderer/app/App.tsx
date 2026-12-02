@@ -870,8 +870,8 @@ export function App() {
                         <input type="password" value={settingsDraft.qqAccessToken} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqAccessToken: e.target.value })} placeholder="没设鉴权就留空" />
                       </label>
                       <label className="field" style={{ gridColumn: '1 / -1' }}>
-                        <span>可选发言白名单（QQ 号 / 群号，逗号分隔；留空 = 不限制）</span>
-                        <input value={settingsDraft.qqAllowedTargets} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqAllowedTargets: e.target.value })} placeholder="留空表示不加限制" />
+                        <span>收发白名单（QQ 群号 / 好友号，逗号分隔；留空 = 不限制；填写后非白名单群聊既不接收也不回复）</span>
+                        <input value={settingsDraft.qqAllowedTargets} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqAllowedTargets: e.target.value })} placeholder="例如：123456789, 987654321（留空表示不加限制）" />
                       </label>
                     </div>
                   </>
@@ -889,6 +889,9 @@ export function App() {
                     </button>
                     <button type="button" className="btn" aria-pressed={settingsDraft.qqAutoWakeOnMessage} onClick={() => setSettingsDraft({ ...settingsDraft, qqAutoWakeOnMessage: !settingsDraft.qqAutoWakeOnMessage })}>
                       收到 QQ 消息自动醒来：{settingsDraft.qqAutoWakeOnMessage ? '开启' : '关闭'}
+                    </button>
+                    <button type="button" className="btn" aria-pressed={settingsDraft.qqAllowPrivate} onClick={() => setSettingsDraft({ ...settingsDraft, qqAllowPrivate: !settingsDraft.qqAllowPrivate })}>
+                      允许私聊收发：{settingsDraft.qqAllowPrivate ? '开启' : '已关闭'}
                     </button>
                     {settingsDraft.qqMode === 'official' && (
                       <button type="button" className="btn ghost" aria-pressed={settingsDraft.qqBotSandbox} onClick={() => setSettingsDraft({ ...settingsDraft, qqBotSandbox: !settingsDraft.qqBotSandbox })}>
@@ -911,6 +914,7 @@ export function App() {
                           qqAccessToken: settingsDraft.qqAccessToken,
                           qqAutoWakeOnMessage: settingsDraft.qqAutoWakeOnMessage,
                           qqAllowedTargets: settingsDraft.qqAllowedTargets,
+                          qqAllowPrivate: settingsDraft.qqAllowPrivate,
                         },
                         settingsDraft.qqMode === 'official' ? 'QQ 官方机器人配置已保存，正在直连…' : 'OneBot v11 配置已保存，正在连接…',
                       )

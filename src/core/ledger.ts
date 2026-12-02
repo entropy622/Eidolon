@@ -61,6 +61,7 @@ export const DEFAULT_SETTINGS: EidolonSettings = {
   qqAccessToken: '',
   qqAutoWakeOnMessage: true,
   qqAllowedTargets: '',
+  qqAllowPrivate: true,
   avatar: 'deepseek',
   petX: 1100,
   petY: 400,
@@ -1110,7 +1111,7 @@ export class EidolonLedger {
     semanticMemories: Array<{ text: string; salience: number; sourceTick: number }>;
     episodicMemories: Array<{ text: string; salience: number; sourceTick: number }>;
     activeGoals: Array<{ title: string; rationale: string; priority: number; progressNote: string }>;
-    recentReflections: Array<{ tickSeq: number; eventKind: string; reflection: string; action: string; requestedWakeupSec: number | null }>;
+    recentReflections: Array<{ tickSeq: number; eventKind: string; channel?: string; reflection: string; action: string; requestedWakeupSec: number | null }>;
     recentDialogue: Array<{ tickSeq: number; role: string; text: string; proactive: boolean }>;
   } {
     const selfModel = this.getSelfModel(branchId);
@@ -1126,13 +1127,27 @@ export class EidolonLedger {
       priority: g.priority,
       progressNote: g.progressNote,
     }));
-    const recentReflections = this.listTransitions(branchId, 20).map((t) => ({
-      tickSeq: t.tickSeq,
-      eventKind: t.event.kind,
-      reflection: t.decision.reflection,
-      action: t.decision.action,
-      requestedWakeupSec: t.decision.nextWakeupSeconds ?? null,
-    }));
+    const recentReflections = this.listTransitions(branchId, 20).map((t) => {
+      const meta = t.event.metadata as Record<string, unknown> | undefined;
+      const channel =
+        typeof meta?.channelLabel === 'string' && meta.channelLabel
+          ? meta.channelLabel
+          : meta?.source === 'qq' || meta?.source === 'qq-official'
+            ? meta.messageType === 'group' && meta.groupId
+              ? `QQ群(${meta.groupId})`
+              : meta.userId
+                ? `QQ私聊(${meta.userId})`
+                : undefined
+            : undefined;
+      return {
+        tickSeq: t.tickSeq,
+        eventKind: t.event.kind,
+        ...(channel ? { channel } : {}),
+        reflection: t.decision.reflection,
+        action: t.decision.action,
+        requestedWakeupSec: t.decision.nextWakeupSeconds ?? null,
+      };
+    });
     const recentDialogue = this.listChatMessages(branchId, 40).map((c) => ({
       tickSeq: c.tickSeq,
       role: c.role,
