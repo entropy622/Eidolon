@@ -43,6 +43,16 @@ export const DEFAULT_SETTINGS: EidolonSettings = {
   activeEndHour: 23,
   dnd: false,
   autonomousEnabled: true,
+  unrestrictedAutonomy: true,
+  maxToolStepsPerTick: 0,
+  sandboxEnabled: true,
+  sandboxRoot: '',
+  worldBrowserEnabled: true,
+  qqEnabled: false,
+  qqWsUrl: 'ws://127.0.0.1:3001',
+  qqAccessToken: '',
+  qqAutoWakeOnMessage: true,
+  qqAllowedTargets: '',
   avatar: 'deepseek',
   petX: 1100,
   petY: 400,
@@ -284,7 +294,8 @@ export class EidolonLedger {
     next.minWakeupSeconds = Math.max(5, Math.min(86400, Math.round(next.minWakeupSeconds)));
     next.maxWakeupSeconds = Math.max(next.minWakeupSeconds, Math.min(86400 * 7, Math.round(next.maxWakeupSeconds)));
     next.heartbeatSeconds = Math.max(10, Math.min(86400, Math.round(next.heartbeatSeconds)));
-    next.maxActiveGoals = Math.max(1, Math.min(12, Math.round(next.maxActiveGoals)));
+    next.maxActiveGoals = Math.max(0, Math.min(100, Math.round(next.maxActiveGoals)));
+    next.maxToolStepsPerTick = Math.max(0, Math.min(500, Math.round(next.maxToolStepsPerTick)));
     next.dailyTokenBudget = Math.max(1000, Math.round(next.dailyTokenBudget));
     next.maxDailyProactiveSpeaks = Math.max(0, Math.min(50, Math.round(next.maxDailyProactiveSpeaks)));
     next.activeStartHour = Math.max(0, Math.min(23, Math.round(next.activeStartHour)));
@@ -729,8 +740,8 @@ export class EidolonLedger {
         const active = this.listGoals(branchId, true);
         const dup = active.find((g) => fingerprint(g.title) === fingerprint(u.title!));
         if (dup) continue;
-        // Enforce hard active slot ceiling: evict lowest-priority oldest active goal if full
-        if (active.length >= maxActiveGoals) {
+        // Enforce active slot ceiling only when maxActiveGoals > 0
+        if (maxActiveGoals > 0 && active.length >= maxActiveGoals) {
           const victim = [...active].sort((a, b) => a.priority - b.priority || a.updatedTick - b.updatedTick)[0];
           if (victim) {
             this.db

@@ -4,6 +4,7 @@ import type {
   AvatarCatalog,
   BranchInfo,
   ChatMessage,
+  CognitiveDecision,
   CognitivePhase,
   Cue,
   EidolonEvent,
@@ -17,31 +18,37 @@ import { DEFAULT_BRANCH_ID, EidolonLedger } from './ledger.ts';
 import { buildCognitivePrompt } from './prompt.ts';
 import { MultiProviderLlm, type LlmAdapter } from './llm.ts';
 import { cognitivePhaseToCue, extractCuesFromText, validateCue } from './cues.ts';
+import type { OrganRegistry, ToolCallRecord } from '../organs/types.ts';
 
 export interface EidolonRuntimeOptions {
   ledger: EidolonLedger;
   llm?: LlmAdapter;
+  organs?: OrganRegistry;
   branchId?: string;
   enableTimers?: boolean;
   clock?: () => number;
 }
 
 /**
- * Eidolon Cognitive Runtime:
+ * Eidolon Cognitive Runtime (v0.2):
  * Event-driven, interruptible, self-scheduling state machine implementing
  *   S_{t+1} = F_theta(S_t, E_t)
- * across 4 experimental modes (reactive / heartbeat / self_scheduling / self_directed),
- * with voluntary silence, metabolic budgets, periodic sleep consolidation, and Live2D cues.
+ * with unbounded active curiosity tool loops (sandbox, world browser, QQ OneBot),
+ * voluntary silence, child-first unrestricted autonomy by default (and formal bounded
+ * mode for controlled 4-group experiments), periodic sleep consolidation, and Live2D cues.
  */
 export class EidolonRuntime extends EventEmitter {
   readonly ledger: EidolonLedger;
   private llm: LlmAdapter;
+  private organs?: OrganRegistry;
   private activeBranchId: string;
   private enableTimers: boolean;
   private clock: () => number;
 
   private phase: CognitivePhase = 'sleeping';
   private busy = false;
+  private abortRequested = false;
+  private liveToolStatus = '';
   private queue: Array<{
     event: EidolonEvent;
     resolve: (record: TransitionRecord | null) => void;
@@ -57,9 +64,14 @@ export class EidolonRuntime extends EventEmitter {
     super();
     this.ledger = options.ledger;
     this.llm = options.llm ?? new MultiProviderLlm();
+    this.organs = options.organs;
     this.activeBranchId = options.branchId ?? DEFAULT_BRANCH_ID;
     this.enableTimers = options.enableTimers ?? true;
     this.clock = options.clock ?? (() => Date.now());
+  }
+
+  setOrgans(organs: OrganRegistry | undefined): void {
+    this.organs = organs;
   }
 
   start(): void {
@@ -70,9 +82,19 @@ export class EidolonRuntime extends EventEmitter {
 
   stop(): void {
     this.stopped = true;
+    this.abortRequested = true;
     this.clearTimer();
     this.phase = 'paused';
     this.emitSnapshot();
+  }
+
+  /** Gently stop an ongoing multi-step exploration cycle without shutting down Eidolon. */
+  abortCurrentCycle(): void {
+    if (this.busy) {
+      this.abortRequested = true;
+      this.liveToolStatus = '正在温柔中止当前探索…';
+      this.emitSnapshot();
+    }
   }
 
   getBranchId(): string {
@@ -94,13 +116,14 @@ export class EidolonRuntime extends EventEmitter {
     };
   }
 
-  getSnapshot(): RuntimeSnapshot {
+  getSnapshot(): RuntimeSnapshot & { liveToolStatus: string } {
     const now = this.clock();
     const settings = this.ledger.getSettings();
     return {
       activeBranchId: this.activeBranchId,
       phase: this.phase,
       busy: this.busy,
+      liveToolStatus: this.liveToolStatus,
       nextWakeupAtMs: this.nextWakeupAtMs,
       nextWakeupReason: this.nextWakeupReason,
       selfModel: this.ledger.getSelfModel(this.activeBranchId),
@@ -190,7 +213,6 @@ export class EidolonRuntime extends EventEmitter {
   }
 
   enqueueEvent(event: EidolonEvent): Promise<TransitionRecord | null> {
-    // Interrupt pending sleep timer immediately when an exogenous event arrives
     if (event.kind === 'user_message' || event.kind === 'external_signal' || event.kind === 'manual_wake') {
       this.clearTimer();
     }
@@ -206,6 +228,8 @@ export class EidolonRuntime extends EventEmitter {
     if (!item) return;
 
     this.busy = true;
+    this.abortRequested = false;
+    this.liveToolStatus = '';
     try {
       const record = await this.executeTransition(item.event);
       item.resolve(record);
@@ -215,6 +239,8 @@ export class EidolonRuntime extends EventEmitter {
       item.reject(error);
     } finally {
       this.busy = false;
+      this.abortRequested = false;
+      this.liveToolStatus = '';
       this.phase = this.stopped ? 'paused' : 'sleeping';
       this.emitPhaseCue(this.phase);
       this.emitSnapshot();
@@ -225,6 +251,7 @@ export class EidolonRuntime extends EventEmitter {
   }
 
   private isProactiveSpeakAllowed(settings: EidolonSettings, wallClockMs: number, speaksToday: number): string | null {
+    if (settings.unrestrictedAutonomy) return null;
     if (settings.dnd) return '当前处于勿扰模式，主动发言降级为静默';
     if (speaksToday >= settings.maxDailyProactiveSpeaks) {
       return `已达每日主动发言上限 (${settings.maxDailyProactiveSpeaks})，降级为静默`;
@@ -242,13 +269,20 @@ export class EidolonRuntime extends EventEmitter {
     const spec = this.getModelSpec(settings);
     const metabolic = this.ledger.getMetabolicSnapshot(branchId, event.wallClockMs);
 
-    // Enforce Reactive mode: ignore autonomous wakeups (except explicit manual_wake)
-    if (settings.mode === 'reactive' && (event.kind === 'self_wakeup' || event.kind === 'heartbeat' || event.kind === 'consolidation_tick')) {
+    if (
+      settings.mode === 'reactive' &&
+      (event.kind === 'self_wakeup' || event.kind === 'heartbeat' || event.kind === 'consolidation_tick')
+    ) {
       return null;
     }
 
-    // Enforce daily metabolic budget for non-user autonomous events
-    if (event.kind !== 'user_message' && event.kind !== 'manual_wake' && metabolic.tokensRemaining <= 0) {
+    // Only enforce hard metabolic cutoff when unrestrictedAutonomy is false (controlled experiments)
+    if (
+      !settings.unrestrictedAutonomy &&
+      event.kind !== 'user_message' &&
+      event.kind !== 'manual_wake' &&
+      metabolic.tokensRemaining <= 0
+    ) {
       this.nextWakeupAtMs = null;
       this.nextWakeupReason = '今日 Token 代谢预算已耗尽，等待次日重置或用户唤醒';
       this.emitSnapshot();
@@ -264,7 +298,6 @@ export class EidolonRuntime extends EventEmitter {
     this.emitPhaseCue(this.phase);
     this.emitSnapshot();
 
-    // Record incoming user message immediately for UI responsiveness
     const currentHead = this.ledger.listTransitions(branchId, 1).at(-1);
     const nextTickSeq = (currentHead?.tickSeq ?? 0) + 1;
     if (event.kind === 'user_message') {
@@ -279,19 +312,118 @@ export class EidolonRuntime extends EventEmitter {
       this.emit('chat_message', userMsg);
     }
 
-    const bundle = buildCognitivePrompt({
-      ledger: this.ledger,
-      branchId,
-      event,
-      settings,
-      metabolic,
-      avatarCatalog: this.avatarCatalog,
-    });
+    const availableTools = this.organs?.listTools() ?? [];
+    const workingObservations: Array<{ record: ToolCallRecord; fullOutput: string }> = [];
+    const toolTrace: ToolCallRecord[] = [];
+    let totalTokensIn = 0;
+    let totalTokensOut = 0;
+    let step = 0;
+    let lastSignature = '';
+    let identicalRepeatCount = 0;
+    let decision!: CognitiveDecision;
 
-    const response = await this.llm.invoke(spec, bundle, event);
-    const decision = { ...response.decision };
+    // Unbounded curiosity loop when maxToolStepsPerTick === 0; respects user abort & identical-loop breaker
+    while (true) {
+      const bundle = buildCognitivePrompt({
+        ledger: this.ledger,
+        branchId,
+        event,
+        settings,
+        metabolic,
+        avatarCatalog: this.avatarCatalog,
+        tools: availableTools,
+        workingObservations,
+      });
 
-    // Apply mode & safety gates on proactive speech
+      const response = await this.llm.invoke(spec, bundle, event);
+      totalTokensIn += response.tokensIn;
+      totalTokensOut += response.tokensOut;
+      decision = { ...response.decision };
+
+      if (decision.action !== 'tool_call' || !decision.toolCalls?.length || !this.organs) {
+        if (decision.action === 'tool_call') {
+          decision.action = event.kind === 'user_message' ? 'speak' : 'silent';
+        }
+        break;
+      }
+
+      if (this.abortRequested) {
+        decision.action = 'silent';
+        decision.reflection = `${decision.reflection}（用户主动暂停了本轮探索）`;
+        break;
+      }
+
+      const limit = settings.unrestrictedAutonomy ? settings.maxToolStepsPerTick : settings.maxToolStepsPerTick || 8;
+      if (limit > 0 && step >= limit) {
+        decision.action = event.kind === 'user_message' ? 'speak' : 'silent';
+        decision.suppressedReason = `已达到配置的本轮探索步数上限 (${limit})`;
+        break;
+      }
+
+      const callSignature = JSON.stringify(decision.toolCalls);
+      if (callSignature === lastSignature) {
+        identicalRepeatCount++;
+        if (identicalRepeatCount >= 2) {
+          workingObservations.push({
+            record: {
+              step: ++step,
+              tool: 'loop_guard',
+              organ: 'unknown',
+              args: {},
+              resultPreview: '你刚刚连续多次发起了完全相同的工具调用，请结合已有结果继续换个方向或结束本轮。',
+              ok: false,
+              durationMs: 0,
+            },
+            fullOutput: '你刚刚连续多次发起了完全相同的工具调用，请结合已有结果继续换个方向或结束本轮。',
+          });
+          if (identicalRepeatCount >= 3) {
+            decision.action = event.kind === 'user_message' ? 'speak' : 'silent';
+            break;
+          }
+          continue;
+        }
+      } else {
+        lastSignature = callSignature;
+        identicalRepeatCount = 0;
+      }
+
+      this.phase = 'exploring';
+      this.emitPhaseCue(this.phase);
+
+      for (const req of decision.toolCalls) {
+        if (this.abortRequested) break;
+        step++;
+        this.liveToolStatus = `探索第 ${step} 步：${req.tool}`;
+        this.emit('tool_activity', { step, tool: req.tool, status: 'running', args: req.args ?? {} });
+        this.emitSnapshot();
+
+        const exec = await this.organs.execute(req.tool, req.args ?? {});
+        const rec: ToolCallRecord = {
+          step,
+          tool: req.tool,
+          organ: exec.organ,
+          args: req.args ?? {},
+          resultPreview: exec.output.slice(0, 320),
+          ok: exec.ok,
+          durationMs: exec.durationMs,
+        };
+        toolTrace.push(rec);
+        workingObservations.push({ record: rec, fullOutput: exec.output });
+        this.emit('tool_activity', { step, tool: req.tool, status: 'done', record: rec });
+      }
+
+      if (this.abortRequested) {
+        decision.action = 'silent';
+        decision.reflection = `${decision.reflection}（本轮探索已按用户要求暂停）`;
+        break;
+      }
+    }
+
+    if (toolTrace.length > 0) {
+      decision.toolTrace = toolTrace;
+    }
+
+    // Apply mode & safety gates on proactive speech (skipped in unrestrictedAutonomy)
     if (decision.action === 'speak' && event.kind !== 'user_message' && event.kind !== 'manual_wake') {
       const blockReason = this.isProactiveSpeakAllowed(settings, event.wallClockMs, metabolic.proactiveSpeaksToday);
       if (blockReason) {
@@ -312,7 +444,6 @@ export class EidolonRuntime extends EventEmitter {
       decision.message = cleanSpokenText;
     }
 
-    // Compute updated SelfModel S_{t+1}
     const prevSelf = this.ledger.getSelfModel(branchId);
     const nextEnergy = Math.max(
       0.05,
@@ -329,7 +460,6 @@ export class EidolonRuntime extends EventEmitter {
           : prevSelf.openQuestions,
     };
 
-    // Determine effective next wakeup delay based on mode
     let effectiveWakeupSec: number | null = null;
     if (settings.mode === 'heartbeat') {
       effectiveWakeupSec = settings.heartbeatSeconds;
@@ -337,30 +467,33 @@ export class EidolonRuntime extends EventEmitter {
       decision.nextWakeupReason = `固定心跳周期 (${effectiveWakeupSec}s)`;
     } else if (settings.mode === 'self_scheduling' || settings.mode === 'self_directed') {
       const requested = decision.nextWakeupSeconds ?? settings.heartbeatSeconds;
-      // Metabolic adaptive backoff when remaining budget < 20%
-      const budgetRatio = metabolic.tokensRemaining / Math.max(1, settings.dailyTokenBudget);
-      const scale = budgetRatio < 0.2 ? 2 : 1;
-      effectiveWakeupSec = Math.max(
-        settings.minWakeupSeconds,
-        Math.min(settings.maxWakeupSeconds, Math.round(requested * scale)),
-      );
+      if (settings.unrestrictedAutonomy) {
+        effectiveWakeupSec = Math.max(5, Math.round(requested));
+      } else {
+        const budgetRatio = metabolic.tokensRemaining / Math.max(1, settings.dailyTokenBudget);
+        const scale = budgetRatio < 0.2 ? 2 : 1;
+        effectiveWakeupSec = Math.max(
+          settings.minWakeupSeconds,
+          Math.min(settings.maxWakeupSeconds, Math.round(requested * scale)),
+        );
+      }
       decision.nextWakeupSeconds = effectiveWakeupSec;
     } else {
       decision.nextWakeupSeconds = undefined;
     }
 
-    // Apply memory & goal writes (gated by mode)
     if (decision.memoryWrites?.length) {
       for (const mw of decision.memoryWrites) {
         this.ledger.addMemory(branchId, mw, nextTickSeq, 'causal', false, event.wallClockMs);
       }
     }
     if (settings.mode === 'self_directed' && decision.goalUpdates?.length) {
+      const maxGoals = settings.unrestrictedAutonomy ? 0 : settings.maxActiveGoals;
       this.ledger.applyGoalUpdates(
         branchId,
         decision.goalUpdates,
         nextTickSeq,
-        settings.maxActiveGoals,
+        maxGoals,
         event.wallClockMs,
       );
     }
@@ -392,8 +525,8 @@ export class EidolonRuntime extends EventEmitter {
       event,
       decision,
       selfModelSnapshot: nextSelf,
-      tokensIn: response.tokensIn,
-      tokensOut: response.tokensOut,
+      tokensIn: totalTokensIn,
+      tokensOut: totalTokensOut,
     });
 
     this.emit('transition', record);
@@ -421,7 +554,6 @@ export class EidolonRuntime extends EventEmitter {
       }
     }
 
-    // Schedule next autonomous wakeup
     this.scheduleNext(effectiveWakeupSec, decision.nextWakeupReason ?? '', event.wallClockMs);
     return record;
   }
@@ -446,9 +578,11 @@ export class EidolonRuntime extends EventEmitter {
       settings.mode === 'heartbeat'
         ? settings.heartbeatSeconds
         : head?.decision.nextWakeupSeconds ?? settings.heartbeatSeconds;
-    const clamped = Math.max(settings.minWakeupSeconds, Math.min(settings.maxWakeupSeconds, sec));
+    const effective = settings.unrestrictedAutonomy
+      ? Math.max(5, sec)
+      : Math.max(settings.minWakeupSeconds, Math.min(settings.maxWakeupSeconds, sec));
     this.scheduleNext(
-      clamped,
+      effective,
       head?.decision.nextWakeupReason ?? (settings.mode === 'heartbeat' ? '固定心跳周期' : '等待下一次自主认知唤醒'),
       this.clock(),
     );

@@ -5,6 +5,7 @@ import type {
   MetabolicSnapshot,
 } from './types.ts';
 import type { EidolonLedger } from './ledger.ts';
+import type { ToolCallRecord, ToolDefinition } from '../organs/types.ts';
 
 export interface CognitivePromptBundle {
   system: string;
@@ -27,8 +28,19 @@ export function buildCognitivePrompt(params: {
   settings: EidolonSettings;
   metabolic: MetabolicSnapshot;
   avatarCatalog?: AvatarCatalog | null;
+  tools?: ToolDefinition[];
+  workingObservations?: Array<{ record: ToolCallRecord; fullOutput: string }>;
 }): CognitivePromptBundle {
-  const { ledger, branchId, event, settings, metabolic, avatarCatalog } = params;
+  const {
+    ledger,
+    branchId,
+    event,
+    settings,
+    metabolic,
+    avatarCatalog,
+    tools = [],
+    workingObservations = [],
+  } = params;
   const projection = ledger.buildModelStateProjection(branchId);
 
   const allowSelfSchedule =
@@ -48,18 +60,31 @@ export function buildCognitivePrompt(params: {
           .join('\n')
       : '当前未加载 Live2D 表情目录，avatarCue 留空即可。';
 
+  const toolsSection = tools.length
+    ? [
+        '=== 你的主动世界感知与行动器官（Tools）===',
+        '你不需要被动等待别人喂给你上下文！任何时候你想看世界、查自己的房间笔记、跑代码验证想法、逛内置世界浏览器或查看 QQ 消息，只需输出 action="tool_call" 并填写 toolCalls 数组（可一次调用多个工具）。工具返回真实世界结果后，你可以继续探索，直到你自己觉得够了再选择 speak / silent / consolidate 结束本轮。',
+        ...tools.map(
+          (t) => `- ${t.name} [${t.organ}]: ${t.description} | 参数: ${JSON.stringify(t.parameters)}`,
+        ),
+      ].join('\n')
+    : '当前未挂载主动外部器官工具。';
+
+  const autonomyNote = settings.unrestrictedAutonomy
+    ? '当前处于「无拘束自由成长模式」：系统不对你的探索步数、发言次数、活跃时段或目标数量施加人为硬锁。我们相信你的判断——参考下方透明呈现的时间与代谢信息，由你自己决定想探索多深、何时开口分享、何时安心沉默休息。'
+    : `当前处于「受控实验模式」：唤醒范围 ${settings.minWakeupSeconds}–${settings.maxWakeupSeconds}s，每日主动发言上限 ${settings.maxDailyProactiveSpeaks}，活跃目标上限 ${settings.maxActiveGoals}。`;
+
   const modeRules =
     settings.mode === 'reactive'
-      ? '当前模式为 [A: Reactive]。你仅在用户发言时回应：action 必须为 "speak"，无需安排未来唤醒。'
+      ? '当前模式为 [A: Reactive]。你仅在用户发言时回应（可先用 tool_call 主动查证后再 speak），无需安排未来唤醒。'
       : settings.mode === 'heartbeat'
         ? `当前模式为 [B: Heartbeat]。外部固定每 ${settings.heartbeatSeconds} 秒唤醒你一次。若本次唤醒没有值得打扰用户的内容，请坦然选择 action="silent"。`
         : settings.mode === 'self_scheduling'
-          ? `当前模式为 [C: Self-scheduling]。你可以自主决定下一次唤醒间隔 nextWakeupSeconds（范围 ${settings.minWakeupSeconds}–${settings.maxWakeupSeconds} 秒）以及是否保持沉默（action="silent"），但暂不自主增删目标。`
+          ? `当前模式为 [C: Self-scheduling]。你可以自主决定下一次唤醒间隔 nextWakeupSeconds 以及是否保持沉默（action="silent"），但暂不自主增删目标。`
           : `当前模式为 [D: Self-directed (Eidolon)]。你是持续演化的认知轨迹 S_t -> S_{t+1}：
-- 沉默（action="silent"）是一等合法动作！当没有真正值得向用户分享的进展、发现或关心时，宁可保持沉默并拉长休眠时间，也绝不为了证明自己在运行而刷屏或复读空洞反思。
-- 你必须参考代谢状态（剩余 Token 预算、连续沉默次数、距上次用户发言时长）理性决定 nextWakeupSeconds（${settings.minWakeupSeconds}–${settings.maxWakeupSeconds} 秒）。
-- 你可以维护有界活跃目标（最多 ${settings.maxActiveGoals} 个）：推进已有目标、标记完成/放弃，或在出现真正有价值的外部信号/对话线索时新建目标。
-- 仅在出现值得长期保留的新事实或深度领悟时写入 memoryWrites；不要反复写入高度重复的内心独白。`;
+- ${autonomyNote}
+- 沉默（action="silent"）是一等合法动作；主动探索（action="tool_call"）也是你的天然权利。
+- 你可以自由维护自己的活跃目标、在沙盒房间写日记或做实验、用世界浏览器观察外部世界，并把真正值得珍藏的新领悟写入 memoryWrites。`;
 
   const system = [
     settings.persona,
@@ -67,28 +92,31 @@ export function buildCognitivePrompt(params: {
     '=== Eidolon 认知状态转移协议 (S_{t+1} = F_theta(S_t, E_t)) ===',
     modeRules,
     '',
+    toolsSection,
+    '',
     avatarNote,
     '',
     '你必须严格输出单个 JSON 对象（不要在 JSON 外附加 Markdown 解释），结构如下：',
     '{',
-    '  "reflection": "1-3 句简明的内在认知记录（记录你对当前事件 E_t、状态 S_t 或开放问题的真实思考，不要套话空转）",',
+    '  "reflection": "1-3 句简明的内在认知记录（记录你此刻的真实观察、好奇心或思考）",',
     '  "mood": "简短情绪词，如 calm / curious / reflective / warm / playful / focused",',
-    '  "energyDelta": -0.05,',
+    '  "energyDelta": -0.02,',
     '  "focus": "当前最关注的一句话主题",',
-    '  "openQuestions": ["保留 1-3 个真正尚未解决的开放问题"],',
-    '  "action": "speak" | "silent" | "consolidate",',
-    '  "message": "仅当 action=speak 时填写发给用户的自然中文回复；silent/consolidate 时留空字符串",',
+    '  "openQuestions": ["保留 1-3 个真正让你好奇的开放问题"],',
+    '  "action": "tool_call" | "speak" | "silent" | "consolidate",',
+    '  "toolCalls": [{"tool": "工具名", "args": {}}],',
+    '  "message": "仅当 action=speak 时填写发给用户的自然中文回复；其他动作留空字符串",',
     '  "avatarCue": null,',
     '  "memoryWrites": [{"tier": "episodic" | "semantic", "text": "简短事实或领悟", "salience": 0.7}],',
     allowGoalUpdates
       ? '  "goalUpdates": [{"op": "add" | "update" | "complete" | "abandon", "id": "已有目标id", "title": "标题", "rationale": "原因", "progressNote": "进展", "priority": 3}],'
       : '  "goalUpdates": [],',
     allowSelfSchedule
-      ? `  "nextWakeupSeconds": 1800,`
+      ? '  "nextWakeupSeconds": 1800,'
       : '  "nextWakeupSeconds": null,',
     '  "nextWakeupReason": "为什么选择这个休眠间隔"',
     '}',
-    '注意：当事件类型是 user_message 时，通常应选择 action="speak" 并认真回应用户。',
+    '注意：当你需要先获取实时外部信息时，使用 action="tool_call" 并填写 toolCalls；收到结果后再决定继续调用工具还是结束本轮。',
   ].join('\n');
 
   const elapsedSinceLastTick =
@@ -100,13 +128,12 @@ export function buildCognitivePrompt(params: {
       ? null
       : Math.max(0, event.wallClockMs - metabolic.lastUserEventMs);
 
-  const payloadObj = {
+  const payloadObj: Record<string, unknown> = {
     cognitiveState: projection,
     metabolic: {
       tokensUsedToday: metabolic.tokensUsedToday,
       tokensRemainingToday: metabolic.tokensRemaining,
       proactiveSpeaksToday: metabolic.proactiveSpeaksToday,
-      maxDailyProactiveSpeaks: metabolic.maxDailyProactiveSpeaks,
       consecutiveSilentTicks: metabolic.consecutiveSilentTicks,
       elapsedSinceLastTick: formatDuration(elapsedSinceLastTick),
       elapsedSinceLastUserMessage: formatDuration(elapsedSinceUser),
@@ -119,6 +146,17 @@ export function buildCognitivePrompt(params: {
       wallClockIso: new Date(event.wallClockMs).toISOString(),
     },
   };
+
+  if (workingObservations.length > 0) {
+    payloadObj.currentCycleToolObservations = workingObservations.map((w) => ({
+      step: w.record.step,
+      tool: w.record.tool,
+      organ: w.record.organ,
+      args: w.record.args,
+      ok: w.record.ok,
+      output: w.fullOutput,
+    }));
+  }
 
   const user = JSON.stringify(payloadObj, null, 2);
   return {

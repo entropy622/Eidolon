@@ -28,6 +28,7 @@ test('self_directed mode enforces DND suppression and metabolic daily token ceil
     const baseMs = Date.UTC(2026, 11, 2, 4, 0, 0); // 12:00 UTC+8
     ledger.updateSettings({
       mode: 'self_directed',
+      unrestrictedAutonomy: false,
       provider: 'mock',
       model: 'eidolon-mock-v1',
       dnd: true,

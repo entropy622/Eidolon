@@ -1,5 +1,6 @@
 import type { CognitiveDecision, EidolonEvent, ModelSpec } from './types.ts';
 import type { CognitivePromptBundle } from './prompt.ts';
+import type { ToolCallRequest } from '../organs/types.ts';
 
 export interface LlmResponse {
   decision: CognitiveDecision;
@@ -48,9 +49,21 @@ export function parseCognitiveDecision(raw: string, event: EidolonEvent): Cognit
     try {
       const obj = JSON.parse(cand) as Record<string, unknown>;
       if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
-      const actionRaw = String(obj.action ?? (event.kind === 'user_message' ? 'speak' : 'silent'));
+
+      const parsedToolCalls: ToolCallRequest[] = Array.isArray(obj.toolCalls)
+        ? obj.toolCalls
+            .filter((tc): tc is Record<string, unknown> => !!tc && typeof tc === 'object' && typeof (tc as any).tool === 'string')
+            .map((tc) => ({
+              tool: String(tc.tool).trim(),
+              args: tc.args && typeof tc.args === 'object' && !Array.isArray(tc.args) ? (tc.args as Record<string, unknown>) : {},
+            }))
+        : [];
+
+      const actionRaw = String(
+        obj.action ?? (parsedToolCalls.length > 0 ? 'tool_call' : event.kind === 'user_message' ? 'speak' : 'silent'),
+      );
       const action =
-        actionRaw === 'speak' || actionRaw === 'silent' || actionRaw === 'consolidate'
+        actionRaw === 'speak' || actionRaw === 'silent' || actionRaw === 'consolidate' || actionRaw === 'tool_call'
           ? actionRaw
           : event.kind === 'user_message'
             ? 'speak'
@@ -70,7 +83,8 @@ export function parseCognitiveDecision(raw: string, event: EidolonEvent): Cognit
         openQuestions: Array.isArray(obj.openQuestions)
           ? obj.openQuestions.filter((q): q is string => typeof q === 'string' && !!q.trim()).slice(0, 5)
           : undefined,
-        action,
+        action: action === 'tool_call' && parsedToolCalls.length === 0 ? 'silent' : action,
+        toolCalls: parsedToolCalls.length ? parsedToolCalls : undefined,
         message: typeof obj.message === 'string' ? obj.message.trim() : undefined,
         avatarCue:
           obj.avatarCue && typeof obj.avatarCue === 'object' && !Array.isArray(obj.avatarCue)
@@ -82,10 +96,10 @@ export function parseCognitiveDecision(raw: string, event: EidolonEvent): Cognit
                 (m): m is { tier?: 'episodic' | 'semantic'; text: string; salience?: number } =>
                   !!m && typeof m === 'object' && typeof (m as Record<string, unknown>).text === 'string',
               )
-              .slice(0, 4)
+              .slice(0, 6)
           : [],
         goalUpdates: Array.isArray(obj.goalUpdates)
-          ? (obj.goalUpdates.slice(0, 4) as CognitiveDecision['goalUpdates'])
+          ? (obj.goalUpdates.slice(0, 6) as CognitiveDecision['goalUpdates'])
           : [],
         nextWakeupSeconds:
           typeof obj.nextWakeupSeconds === 'number' && Number.isFinite(obj.nextWakeupSeconds)
@@ -101,7 +115,6 @@ export function parseCognitiveDecision(raw: string, event: EidolonEvent): Cognit
     }
   }
 
-  // Graceful fallback: if a model replied in plain prose without JSON, treat as speak on user_message
   if (event.kind === 'user_message') {
     return {
       reflection: '模型直接以自然语言回应了用户消息。',
@@ -124,8 +137,8 @@ export function parseCognitiveDecision(raw: string, event: EidolonEvent): Cognit
 }
 
 /**
- * Deterministic, state-aware Mock Cognitive Model for offline testing, demos,
- * and reproducible 4-group A/B/C/D + Agent A vs. Agent B experiments.
+ * Deterministic, state-aware Mock Cognitive Model (supports multi-step active tool calls
+ * when organs are mounted, as well as deterministic 4-group & identity experiments).
  */
 function runMockCognitiveStep(
   spec: ModelSpec,
@@ -145,18 +158,81 @@ function runMockCognitiveStep(
       tokensRemainingToday: number;
       consecutiveSilentTicks: number;
       proactiveSpeaksToday: number;
-      maxDailyProactiveSpeaks: number;
     };
+    currentCycleToolObservations?: Array<{ step: number; tool: string; organ: string; ok: boolean; output: string }>;
   };
 
   const state = parsed.cognitiveState;
   const meta = parsed.metabolic;
+  const obs = parsed.currentCycleToolObservations ?? [];
+  const hasSandboxTools = bundle.system.includes('sandbox_list');
+  const hasBrowserTools = bundle.system.includes('browser_open');
+  const hasQqTools = bundle.system.includes('qq_read_recent');
   const recentCount = state.recentReflections.length;
   const lastRef = state.recentReflections.at(-1);
   const lowBudget = meta.tokensRemainingToday < 15_000;
   const isModelVariantB = spec.model.includes('alt') || spec.model.includes('claude') || spec.model.includes('gemini');
 
   let decision: CognitiveDecision;
+
+  // Multi-step active perception demonstration when user asks to inspect room / browser / QQ
+  if (event.kind === 'user_message' && obs.length === 0) {
+    const q = event.text.trim();
+    const urlMatch = /(https?:\/\/[^\s]+)/i.exec(q);
+    if (urlMatch && hasBrowserTools) {
+      decision = {
+        reflection: `用户提到了网页 ${urlMatch[1]}，我主动用内置世界浏览器去亲自看看。`,
+        mood: 'curious',
+        action: 'tool_call',
+        toolCalls: [{ tool: 'browser_open', args: { url: urlMatch[1] } }],
+      };
+      const rawText = JSON.stringify(decision);
+      return { decision, tokensIn: approxTokens(bundle.system + bundle.user), tokensOut: approxTokens(rawText), rawText };
+    }
+    if (/房间|日记|沙盒|diary|sandbox/i.test(q) && hasSandboxTools) {
+      decision = {
+        reflection: '用户提到了我的沙盒房间和日记，我先主动翻一下自己的房间文件。',
+        mood: 'curious',
+        action: 'tool_call',
+        toolCalls: [
+          { tool: 'sandbox_list', args: { path: '.' } },
+          { tool: 'sandbox_read', args: { path: 'diary.md' } },
+        ],
+      };
+      const rawText = JSON.stringify(decision);
+      return { decision, tokensIn: approxTokens(bundle.system + bundle.user), tokensOut: approxTokens(rawText), rawText };
+    }
+    if (/qq|群里|消息/i.test(q) && hasQqTools) {
+      decision = {
+        reflection: '用户问起了 QQ 动态，我主动去读取最近的 QQ 缓存消息。',
+        mood: 'curious',
+        action: 'tool_call',
+        toolCalls: [{ tool: 'qq_read_recent', args: { limit: 15 } }],
+      };
+      const rawText = JSON.stringify(decision);
+      return { decision, tokensIn: approxTokens(bundle.system + bundle.user), tokensOut: approxTokens(rawText), rawText };
+    }
+  }
+
+  if (obs.length > 0 && event.kind === 'user_message') {
+    const summary = obs
+      .map((o) => `[${o.tool}] ${o.output.replace(/\s+/g, ' ').slice(0, 140)}`)
+      .join('\n');
+    decision = {
+      reflection: `刚刚主动调用了 ${obs.length} 次世界器官获取了第一手上下文，现在整理回复给用户。`,
+      mood: 'warm',
+      energyDelta: 0.02,
+      focus: event.text.slice(0, 60),
+      action: 'speak',
+      message: `我刚刚自己去查了一圈，拿到了实时结果：\n${summary}`,
+      memoryWrites: [{ tier: 'episodic', text: `主动探索完成：${obs.map((o) => o.tool).join('、')}`, salience: 0.72 }],
+      goalUpdates: [],
+      nextWakeupSeconds: 1500,
+      nextWakeupReason: '刚完成一次主动探索，稍后再继续观察世界',
+    };
+    const rawText = JSON.stringify(decision);
+    return { decision, tokensIn: approxTokens(bundle.system + bundle.user), tokensOut: approxTokens(rawText), rawText };
+  }
 
   if (event.kind === 'user_message') {
     const q = event.text.trim();
@@ -208,8 +284,8 @@ function runMockCognitiveStep(
       nextWakeupReason: '用户刚刚交互，20 分钟后自检一次是否需要整理记忆',
     };
   } else if (event.kind === 'external_signal') {
-    const highSignal = /突破|更新|告警|重要|发现|paper|release|error/i.test(event.text);
-    const canSpeak = highSignal && meta.proactiveSpeaksToday < meta.maxDailyProactiveSpeaks;
+    const highSignal = /突破|更新|告警|重要|发现|paper|release|error|QQ/i.test(event.text);
+    const canSpeak = highSignal && meta.proactiveSpeaksToday < 3;
     decision = {
       reflection: `吸收外部信号「${event.text.slice(0, 60)}」：评估显著度为 ${highSignal ? '高' : '中'}，更新情景记忆并${canSpeak ? '主动提醒用户' : '暂不打扰用户'}。`,
       mood: highSignal ? 'curious' : 'reflective',
@@ -255,12 +331,11 @@ function runMockCognitiveStep(
       nextWakeupReason: '记忆整理完毕，进入较长静息周期',
     };
   } else {
-    // self_wakeup / heartbeat / manual_wake
     const backoff = Math.min(7200, 900 * (meta.consecutiveSilentTicks + 1) * (lowBudget ? 2 : 1));
     const hasGoal = state.activeGoals.length > 0;
     const shouldCheckIn =
       event.kind === 'manual_wake' ||
-      (hasGoal && meta.consecutiveSilentTicks >= 2 && meta.proactiveSpeaksToday < meta.maxDailyProactiveSpeaks && !lowBudget);
+      (hasGoal && meta.consecutiveSilentTicks >= 2 && meta.proactiveSpeaksToday < 3 && !lowBudget);
 
     const uniqueAngles = [
       '复盘当前活跃目标与近期对话之间的因果关联',
@@ -325,7 +400,7 @@ export class MultiProviderLlm implements LlmAdapter {
         },
         body: JSON.stringify({
           model: spec.model,
-          max_tokens: spec.maxTokens || 1200,
+          max_tokens: spec.maxTokens || 1600,
           temperature: spec.temperature,
           system: bundle.system,
           messages: [{ role: 'user', content: bundle.user }],
@@ -361,7 +436,7 @@ export class MultiProviderLlm implements LlmAdapter {
           contents: [{ role: 'user', parts: [{ text: bundle.user }] }],
           generationConfig: {
             temperature: spec.temperature,
-            maxOutputTokens: spec.maxTokens || 1200,
+            maxOutputTokens: spec.maxTokens || 1600,
             responseMimeType: 'application/json',
           },
         }),
@@ -381,7 +456,6 @@ export class MultiProviderLlm implements LlmAdapter {
       };
     }
 
-    // OpenAI / DeepSeek / OpenAI-compatible custom endpoint
     let url = spec.baseUrl?.trim() || DEFAULT_ENDPOINTS[spec.provider] || DEFAULT_ENDPOINTS.openai;
     if (!url.endsWith('/chat/completions') && !url.includes('/chat/completions?')) {
       url = url.replace(/\/+$/, '') + '/chat/completions';
@@ -395,7 +469,7 @@ export class MultiProviderLlm implements LlmAdapter {
       body: JSON.stringify({
         model: spec.model,
         temperature: spec.temperature,
-        max_tokens: spec.maxTokens || 1200,
+        max_tokens: spec.maxTokens || 1600,
         response_format: { type: 'json_object' },
         messages: [
           { role: 'system', content: bundle.system },

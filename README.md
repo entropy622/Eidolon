@@ -17,13 +17,12 @@
    - **一键换脑（Brain Swap）**：随时在 `Mock / DeepSeek / OpenAI / Anthropic / Gemini / Custom OpenAI-Compatible` 之间热切换 $\theta$，延续同一条认知轨迹。
    - **一键分叉（Fork）与 Agent A vs B 记忆注入实验**：将 $S_t$ 分叉成两条独立分支，或克隆为「全部历史标记为 `injected`、但对模型投影字节级一致」的 Agent B 副本。
 
-2. **合法沉默、自主唤醒与代谢边界（`src/core/runtime.ts`）**
-   - `speak` 只是众多 Action 之一，**沉默（`silent`）** 是一等合法动作；`consolidate` 执行周期性睡眠记忆整合（3 层记忆 + 遗忘墓碑 + 有界活跃目标槽）。
-   - 支持 **4 种运行/实验模式** 实时切换：
-     - `A · reactive`：仅被动应答用户消息
-     - `B · heartbeat`：固定周期心跳唤醒
-     - `C · self_scheduling`：模型自主决定 `nextWakeupSeconds` 与沉默，受每日 Token 代谢预算与退避约束
-     - `D · self_directed`：完整 Eidolon（自主唤醒 + 沉默 + 有界活跃目标 + 睡眠记忆整合 + 勿扰/时段边界）
+2. **无拘束自主探索、主动世界器官与合法沉默（`src/core/runtime.ts` + `src/organs/`）**
+   - 默认开启 **自由成长模式（`unrestrictedAutonomy: true`、`maxToolStepsPerTick: 0` 无步数上限）**：不对她的好奇心步数、发言频率或目标数量施加人为硬锁，只在界面保留随手可点的「暂停本轮探索」。
+   - **内置持久化世界浏览器（`persist:eidolon-world`）**：复用 Electron Chromium，保留你在 B 站 / X / GitHub / 知乎 / 微博等平台的真实登录态，模型可通过 `browser_open / browser_snapshot / browser_click / browser_type / browser_scroll / browser_back` 自主看世界。
+   - **专属沙盒房间（`EIDOLON_HOME/sandbox/`）**：通过 `sandbox_list / sandbox_read / sandbox_write / sandbox_delete / sandbox_exec` 自由写日记、记笔记、运行 Python/Node 实验并获取真实终端输出反馈。
+   - **QQ 实时感知通道（原生 OneBot v11 客户端）**：零依赖兼容 NapCatQQ / Lagrange.Core / LLOneBot，通过 `qq_read_recent / qq_get_group_history / qq_list_contacts / qq_send_message` 主动感知和互动。
+   - 同样保留 **4 种受控实验模式**（`A · reactive`、`B · heartbeat`、`C · self_scheduling`、`D · self_directed`）供对照实验使用。
 
 3. **Live2D 桌面具身与 Soft UI 观测站（`src/electron/` + `src/renderer/`）**
    - 移植自 PekoPet 的 Cubism SDK for Web 5-r.5 透明桌宠窗口（拖拽、鼠标锚点滚轮缩放、75% 越界约束、穿透、视线追踪与 `[[eidolon:{...}]]` / `[[peko:{...}]]` 流式表情控制）。

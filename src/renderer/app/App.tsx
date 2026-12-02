@@ -19,12 +19,21 @@ declare const window: {
   };
 };
 
+interface WorldState {
+  sandboxRoot: string;
+  browser: { open: boolean; visible: boolean; url: string; title: string };
+  qq: { connected: boolean; enabled: boolean; wsUrl: string; selfId: string; bufferedMessages: number; lastError: string };
+  qqRecent: Array<{ id: string; messageType: string; userId: string; groupId?: string; senderName: string; text: string; timeMs: number }>;
+  tools: Array<{ name: string; organ: string; description: string }>;
+}
+
 interface AppState {
-  snapshot: RuntimeSnapshot;
+  snapshot: RuntimeSnapshot & { liveToolStatus?: string };
   messages: ChatMessage[];
   transitions: TransitionRecord[];
   memories: MemoryItem[];
   goals: GoalItem[];
+  world: WorldState;
   avatarRegistry: Record<string, { name: string; author: string }>;
   catalog: AvatarCatalog;
   avatarState: { layers: Record<string, boolean> };
@@ -34,7 +43,7 @@ interface AppState {
   modelFile: string;
 }
 
-type TabId = 'chat' | 'trajectory' | 'memory' | 'settings' | 'avatar';
+type TabId = 'chat' | 'world' | 'trajectory' | 'memory' | 'settings' | 'avatar';
 
 const MODE_LABELS: Record<ExperimentMode, string> = {
   reactive: 'A · Reactive（仅被动应答）',
@@ -46,7 +55,7 @@ const MODE_LABELS: Record<ExperimentMode, string> = {
 const PHASE_LABELS: Record<string, string> = {
   sleeping: '静息观察',
   pondering: '内在思考中',
-  exploring: '吸收信号中',
+  exploring: '自由探索世界',
   consolidating: '睡眠整合记忆',
   speaking: '表达中',
   paused: '已暂停',
@@ -74,6 +83,9 @@ export function App() {
   const [chatInput, setChatInput] = useState('');
   const [signalInput, setSignalInput] = useState('');
   const streamEndRef = useRef<HTMLDivElement>(null);
+
+  // World Browser URL bar
+  const [browserUrlInput, setBrowserUrlInput] = useState('https://www.bilibili.com');
 
   // Trajectory lab state
   const [forkName, setForkName] = useState('');
@@ -164,7 +176,7 @@ export function App() {
     );
   }
 
-  const { snapshot, messages, transitions, memories, goals, catalog, avatarRegistry } = appState;
+  const { snapshot, messages, transitions, memories, goals, world, catalog, avatarRegistry } = appState;
   const { settings, metabolic, selfModel, chain, branches } = snapshot;
   const activeBranch = branches.find((b) => b.id === snapshot.activeBranchId);
   const budgetPct = Math.min(100, Math.round((metabolic.tokensUsedToday / Math.max(1, metabolic.dailyTokenBudget)) * 100));
@@ -190,7 +202,7 @@ export function App() {
           <span className="brand-title">Eidolon</span>
           <span className={`presence-pill ${snapshot.busy ? 'is-busy' : ''} ${snapshot.phase === 'paused' ? 'is-paused' : ''}`}>
             <span className="presence-dot" />
-            {PHASE_LABELS[snapshot.phase] || snapshot.phase} · {activeBranch?.name} · {formatCountdown(snapshot.nextWakeupAtMs, nowMs)}
+            {snapshot.liveToolStatus || `${PHASE_LABELS[snapshot.phase] || snapshot.phase} · ${activeBranch?.name} · ${formatCountdown(snapshot.nextWakeupAtMs, nowMs)}`}
           </span>
         </div>
 
@@ -198,8 +210,9 @@ export function App() {
           {(
             [
               ['chat', '对话'],
+              ['world', '世界'],
               ['trajectory', '认知轨迹'],
-              ['memory', '记忆与目标'],
+              ['memory', '记忆'],
               ['settings', '运行时'],
               ['avatar', 'Live2D'],
             ] as Array<[TabId, string]>
@@ -254,25 +267,32 @@ export function App() {
           <div className="chat-layout">
             <div className="row" style={{ marginBottom: 8 }}>
               <span className="meta">
-                分支 <b>{activeBranch?.name}</b> · Tick #{activeBranch?.headTick ?? 0} · 模型 θ=<code>{settings.provider}/{settings.model}</code> · 情绪 <b>{selfModel.mood}</b>
+                <b>{activeBranch?.name}</b> · Tick #{activeBranch?.headTick ?? 0} · θ=<code>{settings.provider}/{settings.model}</code> ·{' '}
+                {settings.unrestrictedAutonomy ? '自由探索模式' : MODE_LABELS[settings.mode]} · 已挂载 {world.tools.length} 个世界器官
               </span>
               <div className="actions">
-                <button
-                  type="button"
-                  className="btn ghost"
-                  disabled={snapshot.busy}
-                  onClick={() => void run(() => window.eidolon.invoke('wake_now', { kind: 'self_wakeup', reason: '手动触发一次自主认知周期' }), '已完成一次自主认知跃迁')}
-                >
-                  触发自主唤醒
-                </button>
-                <button
-                  type="button"
-                  className="btn ghost"
-                  disabled={snapshot.busy}
-                  onClick={() => void run(() => window.eidolon.invoke('consolidate_now'), '已完成一次睡眠记忆整合')}
-                >
-                  睡眠整合
-                </button>
+                {snapshot.busy ? (
+                  <button type="button" className="btn danger" onClick={() => void window.eidolon.invoke('abort_cycle')}>
+                    暂停本轮探索
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      onClick={() => void run(() => window.eidolon.invoke('open_world_browser'))}
+                    >
+                      打开世界浏览器
+                    </button>
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      onClick={() => void run(() => window.eidolon.invoke('wake_now', { kind: 'self_wakeup', reason: '手动触发一次自主认知探索' }), '已完成一次自主认知跃迁')}
+                    >
+                      触发自主唤醒
+                    </button>
+                  </>
+                )}
               </div>
             </div>
 
@@ -281,8 +301,9 @@ export function App() {
                 <div className="card" style={{ marginTop: 28 }}>
                   <h2>Eidolon · 持续演化的认知映像</h2>
                   <p className="meta" style={{ fontSize: 13 }}>
-                    S<sub>t+1</sub> = F<sub>θ</sub>(S<sub>t</sub>, E<sub>t</sub>)。当前运行在 <b>{MODE_LABELS[settings.mode]}</b> 模式，底层模型 <code>{settings.provider}/{settings.model}</code>。
-                    你可以直接对话，或点右上角「触发自主唤醒」观察它在无用户输入时的静默思考、记忆演化与自主调度。
+                    S<sub>t+1</sub> = F<sub>θ</sub>(S<sub>t</sub>, E<sub>t</sub>)。她现在处于<b>{settings.unrestrictedAutonomy ? '无拘束自由成长模式' : '受控实验模式'}</b>，
+                    拥有自己的<b>沙盒房间</b>、<b>持久化内置世界浏览器</b>（可保留你的社交媒体登录态）以及 <b>OneBot v11 QQ 实时感知通道</b>。
+                    你可以试试直接发：「去看看你的沙盒房间和日记里写了什么」，或去「世界」页为她登录 B 站 / X / GitHub / QQ！
                   </p>
                 </div>
               ) : (
@@ -303,7 +324,7 @@ export function App() {
 
             <div className="composer">
               <textarea
-                placeholder="输入消息（Enter 发送，Shift+Enter 换行）… 你的发言只是事件总线上的外部事件 E_t 之一"
+                placeholder="输入消息（Enter 发送，Shift+Enter 换行）… 她可以在回答前自主翻房间、看世界浏览器或查 QQ"
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -325,7 +346,7 @@ export function App() {
                       padding: '7px 12px',
                       font: '12px inherit',
                     }}
-                    placeholder="或注入一条外部环境信号 E_t（如 arXiv 论文/代码监控）…"
+                    placeholder="或手动投递一条外部信号 E_t…"
                     value={signalInput}
                     onChange={(e) => setSignalInput(e.target.value)}
                   />
@@ -336,21 +357,213 @@ export function App() {
                     onClick={() => {
                       const s = signalInput.trim();
                       setSignalInput('');
-                      void run(() => window.eidolon.invoke('inject_signal', { text: s }), '外部信号已注入事件总线');
+                      void run(() => window.eidolon.invoke('inject_signal', { text: s }), '外部信号已投递');
                     }}
                   >
-                    注入信号
+                    投递信号
                   </button>
                 </div>
                 <button type="button" className="btn primary" disabled={snapshot.busy || !chatInput.trim()} onClick={sendChat}>
-                  {snapshot.busy ? '状态转移中…' : '发送'}
+                  {snapshot.busy ? (snapshot.liveToolStatus || '思考探索中…') : '发送'}
                 </button>
               </div>
             </div>
           </div>
         )}
 
-        {/* ================= TAB 2: TRAJECTORY OBSERVATORY ================= */}
+        {/* ================= TAB 2: WORLD ORGANS ================= */}
+        {tab === 'world' && settingsDraft && (
+          <div className="scroll-pane">
+            <div className="container">
+              {/* Persistent Built-in World Browser */}
+              <div className="card">
+                <div className="row">
+                  <div>
+                    <h2>内置持久化世界浏览器（看世界的窗户）</h2>
+                    <p className="meta">
+                      独立持久化分区 <code>persist:eidolon-world</code>。你在这里登录后，B 站 / X / GitHub / 知乎 / 微博等登录态会一直保留，Eidolon 醒来时可自己打开网页、滚动阅读、点击探索。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn"
+                    aria-pressed={settings.worldBrowserEnabled}
+                    onClick={() => void applySettingsPatch({ worldBrowserEnabled: !settings.worldBrowserEnabled }, '世界浏览器器官已更新')}
+                  >
+                    {settings.worldBrowserEnabled ? '已挂载' : '已关闭'}
+                  </button>
+                </div>
+
+                <div className="stat-box" style={{ marginTop: 12 }}>
+                  <div className="stat-label">当前页面状态</div>
+                  <p style={{ margin: '4px 0 0', fontSize: 13 }}>
+                    {world.browser.open ? `${world.browser.title || '加载中'} · ${world.browser.url}` : '窗口尚未打开（点击下方按钮打开并登录社交媒体）'}
+                  </p>
+                </div>
+
+                <div className="row" style={{ marginTop: 12 }}>
+                  <input
+                    style={{ flex: 1, minWidth: 200, background: '#f1f5f9', border: 0, borderRadius: 14, padding: '10px 14px', font: '13px inherit' }}
+                    value={browserUrlInput}
+                    onChange={(e) => setBrowserUrlInput(e.target.value)}
+                    placeholder="https://..."
+                  />
+                  <div className="actions">
+                    <button type="button" className="btn primary" onClick={() => void run(() => window.eidolon.invoke('open_world_browser', { url: browserUrlInput }))}>
+                      打开并访问
+                    </button>
+                    {world.browser.visible && (
+                      <button type="button" className="btn ghost" onClick={() => void run(() => window.eidolon.invoke('hide_world_browser'))}>
+                        隐藏窗口（后台保持登录态）
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="actions" style={{ marginTop: 10 }}>
+                  {[
+                    ['B 站', 'https://www.bilibili.com'],
+                    ['X (Twitter)', 'https://x.com'],
+                    ['GitHub', 'https://github.com'],
+                    ['知乎', 'https://www.zhihu.com'],
+                    ['微博', 'https://weibo.com'],
+                    ['arXiv CS.AI', 'https://arxiv.org/list/cs.AI/recent'],
+                  ].map(([label, url]) => (
+                    <button
+                      key={url}
+                      type="button"
+                      className="btn ghost"
+                      onClick={() => {
+                        setBrowserUrlInput(url);
+                        void run(() => window.eidolon.invoke('open_world_browser', { url }));
+                      }}
+                    >
+                      去登录 / 逛 {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Her Sandbox Room */}
+              <div className="card">
+                <div className="row">
+                  <div>
+                    <h2>她的专属沙盒房间（Sandbox）</h2>
+                    <p className="meta">
+                      她可以在自己的房间里写日记（<code>diary.md</code>）、整理笔记、写并运行 Python / Node 脚本获取真实运行反馈。目录隔离在房间内，保护你的系统盘。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn"
+                    aria-pressed={settings.sandboxEnabled}
+                    onClick={() => void applySettingsPatch({ sandboxEnabled: !settings.sandboxEnabled }, '沙盒房间开关已更新')}
+                  >
+                    {settings.sandboxEnabled ? '已挂载' : '已关闭'}
+                  </button>
+                </div>
+                <div className="stat-box" style={{ marginTop: 12 }}>
+                  <div className="row">
+                    <div>
+                      <div className="stat-label">房间路径</div>
+                      <div style={{ fontSize: 13, marginTop: 2 }}><code>{world.sandboxRoot}</code></div>
+                    </div>
+                    <button type="button" className="btn" onClick={() => void run(() => window.eidolon.invoke('open_sandbox_folder'))}>
+                      在资源管理器中打开房间
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* QQ OneBot v11 Bridge */}
+              <div className="card">
+                <div className="row">
+                  <div>
+                    <h2>QQ 实时感知通道（OneBot v11 · 兼容 NapCatQQ / Lagrange）</h2>
+                    <p className="meta">
+                      原生内置零依赖 OneBot v11 WebSocket 客户端。本地启动 NapCatQQ 或 Lagrange 并开启正向 WebSocket 后，填入地址即可实时感知 QQ 群/私聊上下文与收发消息。
+                    </p>
+                  </div>
+                  <span className={`badge ${world.qq.connected ? 'causal' : 'silent'}`}>
+                    {world.qq.connected ? `已连接 (${world.qq.selfId || 'QQ'})` : world.qq.enabled ? '重连中…' : '未启用'}
+                  </span>
+                </div>
+
+                {world.qq.lastError && <p className="meta" style={{ color: '#b94b78', marginTop: 8 }}>{world.qq.lastError}</p>}
+
+                <div className="grid-2" style={{ marginTop: 12 }}>
+                  <label className="field">
+                    <span>OneBot v11 WebSocket 地址</span>
+                    <input value={settingsDraft.qqWsUrl} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqWsUrl: e.target.value })} placeholder="ws://127.0.0.1:3001" />
+                  </label>
+                  <label className="field">
+                    <span>Access Token（如 NapCat 配置了则填写）</span>
+                    <input type="password" value={settingsDraft.qqAccessToken} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqAccessToken: e.target.value })} placeholder="可选" />
+                  </label>
+                  <label className="field" style={{ gridColumn: '1 / -1' }}>
+                    <span>可选发言白名单（QQ 号 / 群号，逗号分隔；留空 = 完全不限制）</span>
+                    <input value={settingsDraft.qqAllowedTargets} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqAllowedTargets: e.target.value })} placeholder="留空表示不加限制" />
+                  </label>
+                </div>
+
+                <div className="row" style={{ marginTop: 12 }}>
+                  <div className="actions">
+                    <button type="button" className="btn" aria-pressed={settingsDraft.qqEnabled} onClick={() => setSettingsDraft({ ...settingsDraft, qqEnabled: !settingsDraft.qqEnabled })}>
+                      QQ 通道：{settingsDraft.qqEnabled ? '开启' : '关闭'}
+                    </button>
+                    <button type="button" className="btn" aria-pressed={settingsDraft.qqAutoWakeOnMessage} onClick={() => setSettingsDraft({ ...settingsDraft, qqAutoWakeOnMessage: !settingsDraft.qqAutoWakeOnMessage })}>
+                      收到新消息自动唤醒：{settingsDraft.qqAutoWakeOnMessage ? '开启' : '关闭'}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() =>
+                      void applySettingsPatch(
+                        {
+                          qqEnabled: settingsDraft.qqEnabled,
+                          qqWsUrl: settingsDraft.qqWsUrl,
+                          qqAccessToken: settingsDraft.qqAccessToken,
+                          qqAutoWakeOnMessage: settingsDraft.qqAutoWakeOnMessage,
+                          qqAllowedTargets: settingsDraft.qqAllowedTargets,
+                        },
+                        'QQ OneBot 配置已应用',
+                      )
+                    }
+                  >
+                    保存并连接 QQ
+                  </button>
+                </div>
+
+                {world.qqRecent.length > 0 && (
+                  <div className="stat-box" style={{ marginTop: 12 }}>
+                    <div className="stat-label">最近收到的 QQ 消息（共 {world.qq.bufferedMessages} 条缓存）</div>
+                    {world.qqRecent.slice(-5).map((m) => (
+                      <p key={m.id} className="meta" style={{ marginTop: 4 }}>
+                        [{m.messageType === 'group' ? `群 ${m.groupId}` : '私聊'}] <b>{m.senderName}</b>: {m.text}
+                      </p>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Active Organ Tools Overview */}
+              <div className="card">
+                <h2>当前已挂载给模型的器官工具（{world.tools.length} 个）</h2>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {world.tools.map((t) => (
+                    <div key={t.name} className="meta">
+                      <span className="badge speak" style={{ marginRight: 6 }}>{t.organ}</span>
+                      <b><code>{t.name}</code></b> — {t.description}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ================= TAB 3: TRAJECTORY OBSERVATORY ================= */}
         {tab === 'trajectory' && (
           <div className="scroll-pane">
             <div className="container">
@@ -359,7 +572,7 @@ export function App() {
                   <div>
                     <h2>认知状态轨迹观测站 · S<sub>0</sub> → S<sub>t</sub></h2>
                     <p className="meta">
-                      追踪 Pattern-centric 演化链：验证 SHA-256 因果哈希、对比物理时间与逻辑 Tick、执行状态分叉（Fork）与 Agent A/B 记忆注入实验。
+                      追踪 Pattern-centric 演化链：验证 SHA-256 因果哈希、每轮主动器官探索轨迹、对比物理时间与逻辑 Tick，并执行分叉与 Agent A/B 实验。
                     </p>
                   </div>
                   <span className={`badge ${chain.valid ? 'causal' : 'injected'}`}>
@@ -381,9 +594,9 @@ export function App() {
                     </div>
                   </div>
                   <div className="stat-box">
-                    <div className="stat-label">今日代谢预算 ({budgetPct}%)</div>
+                    <div className="stat-label">今日代谢消耗（参考视角 {budgetPct}%）</div>
                     <div className="stat-val" style={{ fontSize: 14 }}>
-                      {metabolic.tokensUsedToday.toLocaleString()} / {metabolic.dailyTokenBudget.toLocaleString()} tok
+                      {metabolic.tokensUsedToday.toLocaleString()} tok
                     </div>
                     <div className="progress-bar">
                       <div className="progress-fill" style={{ width: `${budgetPct}%` }} />
@@ -404,7 +617,6 @@ export function App() {
                 </div>
               </div>
 
-              {/* Branching & Philosophical Fork / Agent B Lab */}
               <div className="card">
                 <h2>认知分支与哲学实验室（Fork / Agent B 注入 / 换脑）</h2>
                 <div className="actions" style={{ marginBottom: 12 }}>
@@ -435,7 +647,7 @@ export function App() {
                         void run(async () => {
                           await window.eidolon.invoke('fork_branch', { name: forkName || `Fork @#${activeBranch?.headTick ?? 0}`, asInjectedClone: false });
                           setForkName('');
-                        }, '已分叉出新的因果分支（可在「运行时」切换不同模型 θ 进行换脑实验）')
+                        }, '已分叉出新的因果分支')
                       }
                     >
                       分叉当前状态 (Fork)
@@ -447,7 +659,7 @@ export function App() {
                         void run(async () => {
                           await window.eidolon.invoke('fork_branch', { name: forkName || `Agent B (注入 @#${activeBranch?.headTick ?? 0})`, asInjectedClone: true });
                           setForkName('');
-                        }, '已克隆为 Agent B（全部历史标记为 injected，但对模型投影完全一致）')
+                        }, '已克隆为 Agent B（全部历史标记为 injected，模型投影字节一致）')
                       }
                     >
                       创建 Agent B 注入副本
@@ -468,7 +680,6 @@ export function App() {
                 </div>
               </div>
 
-              {/* Built-in Automated Experiment Runner */}
               <div className="card">
                 <div className="row">
                   <div>
@@ -484,8 +695,7 @@ export function App() {
                         void run(async () => {
                           setExpRunning(true);
                           try {
-                            const res = await window.eidolon.invoke('run_experiment', { kind: 'benchmark' });
-                            setBenchmarkResult(res);
+                            setBenchmarkResult(await window.eidolon.invoke('run_experiment', { kind: 'benchmark' }));
                           } finally {
                             setExpRunning(false);
                           }
@@ -502,8 +712,7 @@ export function App() {
                         void run(async () => {
                           setExpRunning(true);
                           try {
-                            const res = await window.eidolon.invoke('run_experiment', { kind: 'identity' });
-                            setIdentityResult(res);
+                            setIdentityResult(await window.eidolon.invoke('run_experiment', { kind: 'identity' }));
                           } finally {
                             setExpRunning(false);
                           }
@@ -567,7 +776,6 @@ export function App() {
                 )}
               </div>
 
-              {/* Immutable Transition Ledger */}
               <div className="card">
                 <h2>因果跃迁账本（最新在前，共 {transitions.length} 条）</h2>
                 {transitions.length === 0 ? (
@@ -590,6 +798,18 @@ export function App() {
                           </span>
                         </div>
                         <div style={{ fontSize: 13 }}>{tr.decision.reflection}</div>
+                        {tr.decision.toolTrace && tr.decision.toolTrace.length > 0 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
+                            {tr.decision.toolTrace.map((tc) => (
+                              <div key={tc.step} className="meta" style={{ background: '#fff', padding: '6px 10px', borderRadius: 10 }}>
+                                <span className={`badge ${tc.ok ? 'causal' : 'injected'}`} style={{ marginRight: 6 }}>
+                                  #{tc.step} {tc.organ}:{tc.tool} ({tc.durationMs}ms)
+                                </span>
+                                <span>{tc.resultPreview.replace(/\s+/g, ' ').slice(0, 140)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                         {tr.decision.suppressedReason && <div className="meta" style={{ color: '#b45309' }}>边界约束：{tr.decision.suppressedReason}</div>}
                         {tr.decision.nextWakeupSeconds && (
                           <div className="meta">
@@ -608,25 +828,25 @@ export function App() {
           </div>
         )}
 
-        {/* ================= TAB 3: MEMORY & GOALS ================= */}
+        {/* ================= TAB 4: MEMORY & GOALS ================= */}
         {tab === 'memory' && (
           <div className="scroll-pane">
             <div className="container">
               <div className="card">
                 <div className="row">
                   <div>
-                    <h2>有界活跃目标图（最多 {settings.maxActiveGoals} 个活跃槽位）</h2>
-                    <p className="meta">避免僵尸目标堆积；超出上限时自动释放最低优先级槽位。</p>
+                    <h2>活跃目标图（{settings.unrestrictedAutonomy ? '无数量上限' : `最多 ${settings.maxActiveGoals} 个`}）</h2>
+                    <p className="meta">她可以自主添加、推进或放弃自己关心的好奇目标。</p>
                   </div>
                 </div>
                 <div className="grid-2" style={{ marginTop: 12 }}>
                   <label className="field">
                     <span>新目标标题</span>
-                    <input value={goalTitle} onChange={(e) => setGoalTitle(e.target.value)} placeholder="如：研究 Sleep-time Compute 论文" />
+                    <input value={goalTitle} onChange={(e) => setGoalTitle(e.target.value)} placeholder="如：每天逛逛 arXiv 和 B 站写一条观察日记" />
                   </label>
                   <label className="field">
                     <span>动机 / 理由</span>
-                    <input value={goalRationale} onChange={(e) => setGoalRationale(e.target.value)} placeholder="为什么值得持续关注？" />
+                    <input value={goalRationale} onChange={(e) => setGoalRationale(e.target.value)} placeholder="为什么想关注这件事？" />
                   </label>
                 </div>
                 <div className="actions" style={{ marginTop: 10 }}>
@@ -680,7 +900,7 @@ export function App() {
                 <div className="row">
                   <div>
                     <h2>三层记忆库（语义 Semantic / 情景 Episodic）</h2>
-                    <p className="meta">已删除记忆会写入遗忘墓碑，不会重新冒出；高显著度情景记忆会在睡眠整合时晋升为语义记忆。</p>
+                    <p className="meta">已删除记忆会写入遗忘墓碑；高显著度情景记忆会在睡眠整合时晋升为语义记忆。</p>
                   </div>
                   <button type="button" className="btn" disabled={snapshot.busy} onClick={() => void run(() => window.eidolon.invoke('consolidate_now'), '记忆睡眠整合完成')}>
                     立即执行睡眠整合
@@ -742,10 +962,29 @@ export function App() {
           </div>
         )}
 
-        {/* ================= TAB 4: RUNTIME & MODEL SETTINGS ================= */}
+        {/* ================= TAB 5: RUNTIME & MODEL SETTINGS ================= */}
         {tab === 'settings' && settingsDraft && (
           <div className="scroll-pane">
             <div className="container">
+              <div className="card">
+                <div className="row">
+                  <div>
+                    <h2>自由成长模式（Unrestricted Autonomy）</h2>
+                    <p className="meta">
+                      默认开启：不对她的探索步数、发言次数、活跃时段或目标数量设人为硬锁，把判断权交还给她自己；随时可在上方点「暂停本轮探索」。关闭后可切回带严格预算与上限的受控实验模式。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn"
+                    aria-pressed={settingsDraft.unrestrictedAutonomy}
+                    onClick={() => setSettingsDraft({ ...settingsDraft, unrestrictedAutonomy: !settingsDraft.unrestrictedAutonomy })}
+                  >
+                    {settingsDraft.unrestrictedAutonomy ? '已开启（无拘束）' : '已关闭（受控边界）'}
+                  </button>
+                </div>
+              </div>
+
               <div className="card">
                 <h2>模型权重 θ 热切换（Pattern-centric 换脑）</h2>
                 <p className="meta">更换底层 LLM 提供方或模型后，Eidolon 会直接延续当前分支的认知轨迹 S<sub>t</sub> → S<sub>t+1</sub>，并在账本中记录每一次 θ 变化。</p>
@@ -810,7 +1049,7 @@ export function App() {
               </div>
 
               <div className="card">
-                <h2>认知运行模式与代谢边界</h2>
+                <h2>认知运行模式与人格</h2>
                 <div className="grid-2">
                   <label className="field">
                     <span>实验 / 运行模式</span>
@@ -824,32 +1063,16 @@ export function App() {
                     </select>
                   </label>
                   <label className="field">
-                    <span>每日 Token 代谢上限</span>
+                    <span>单轮最大工具步数（0 = 不设上限）</span>
+                    <input type="number" min={0} value={settingsDraft.maxToolStepsPerTick} onChange={(e) => setSettingsDraft({ ...settingsDraft, maxToolStepsPerTick: Number(e.target.value) })} />
+                  </label>
+                  <label className="field">
+                    <span>参考每日 Token 预算（自由模式下仅作透明提示）</span>
                     <input type="number" value={settingsDraft.dailyTokenBudget} onChange={(e) => setSettingsDraft({ ...settingsDraft, dailyTokenBudget: Number(e.target.value) })} />
-                  </label>
-                  <label className="field">
-                    <span>最小唤醒间隔（秒）</span>
-                    <input type="number" value={settingsDraft.minWakeupSeconds} onChange={(e) => setSettingsDraft({ ...settingsDraft, minWakeupSeconds: Number(e.target.value) })} />
-                  </label>
-                  <label className="field">
-                    <span>最大唤醒间隔（秒）</span>
-                    <input type="number" value={settingsDraft.maxWakeupSeconds} onChange={(e) => setSettingsDraft({ ...settingsDraft, maxWakeupSeconds: Number(e.target.value) })} />
                   </label>
                   <label className="field">
                     <span>固定心跳间隔（秒，Heartbeat 模式）</span>
                     <input type="number" value={settingsDraft.heartbeatSeconds} onChange={(e) => setSettingsDraft({ ...settingsDraft, heartbeatSeconds: Number(e.target.value) })} />
-                  </label>
-                  <label className="field">
-                    <span>每日主动发言上限</span>
-                    <input type="number" value={settingsDraft.maxDailyProactiveSpeaks} onChange={(e) => setSettingsDraft({ ...settingsDraft, maxDailyProactiveSpeaks: Number(e.target.value) })} />
-                  </label>
-                  <label className="field">
-                    <span>活跃时段开始（小时 0-23）</span>
-                    <input type="number" value={settingsDraft.activeStartHour} onChange={(e) => setSettingsDraft({ ...settingsDraft, activeStartHour: Number(e.target.value) })} />
-                  </label>
-                  <label className="field">
-                    <span>活跃时段结束（小时 1-24）</span>
-                    <input type="number" value={settingsDraft.activeEndHour} onChange={(e) => setSettingsDraft({ ...settingsDraft, activeEndHour: Number(e.target.value) })} />
                   </label>
                 </div>
 
@@ -864,13 +1087,13 @@ export function App() {
                       自主调度：{settingsDraft.autonomousEnabled ? '已开启' : '已暂停'}
                     </button>
                     <button type="button" className="btn" aria-pressed={settingsDraft.dnd} onClick={() => setSettingsDraft({ ...settingsDraft, dnd: !settingsDraft.dnd })}>
-                      勿扰模式：{settingsDraft.dnd ? '已开启' : '已关闭'}
+                      系统桌面通知勿扰：{settingsDraft.dnd ? '已开启' : '已关闭'}
                     </button>
                   </div>
                   <button
                     type="button"
                     className="btn primary"
-                    onClick={() => void applySettingsPatch(settingsDraft, '运行时与代谢参数已保存')}
+                    onClick={() => void applySettingsPatch(settingsDraft, '全部运行设置已保存')}
                   >
                     保存全部运行设置
                   </button>
@@ -879,7 +1102,7 @@ export function App() {
 
               <div className="card">
                 <div className="row">
-                  <span className="meta">安全退出将关闭定时调度器并优雅持久化 SQLite 账本。</span>
+                  <span className="meta">安全退出将关闭定时调度器、断开 QQ 连接并优雅持久化 SQLite 账本。</span>
                   <button type="button" className="btn danger" onClick={() => void window.eidolon.invoke('window_action', { action: 'exit' })}>
                     退出 Eidolon
                   </button>
@@ -889,7 +1112,7 @@ export function App() {
           </div>
         )}
 
-        {/* ================= TAB 5: LIVE2D EMBODIMENT ================= */}
+        {/* ================= TAB 6: LIVE2D EMBODIMENT ================= */}
         {tab === 'avatar' && (
           <div className="scroll-pane">
             <div className="container">

@@ -1,3 +1,5 @@
+import type { ToolCallRecord, ToolCallRequest } from '../organs/types.ts';
+
 export type ExperimentMode =
   | 'reactive'
   | 'heartbeat'
@@ -120,7 +122,7 @@ export interface EidolonEvent {
   wallClockMs: number;
 }
 
-export type DecisionAction = 'silent' | 'speak' | 'consolidate';
+export type DecisionAction = 'silent' | 'speak' | 'consolidate' | 'tool_call';
 
 export interface CognitiveDecision {
   reflection: string;
@@ -130,6 +132,8 @@ export interface CognitiveDecision {
   openQuestions?: string[];
   action: DecisionAction;
   message?: string;
+  toolCalls?: ToolCallRequest[];
+  toolTrace?: ToolCallRecord[];
   avatarCue?: Cue;
   memoryWrites?: MemoryWriteSpec[];
   goalUpdates?: GoalUpdateSpec[];
@@ -217,6 +221,16 @@ export interface EidolonSettings {
   activeEndHour: number;
   dnd: boolean;
   autonomousEnabled: boolean;
+  unrestrictedAutonomy: boolean;
+  maxToolStepsPerTick: number; // 0 = unlimited
+  sandboxEnabled: boolean;
+  sandboxRoot: string;
+  worldBrowserEnabled: boolean;
+  qqEnabled: boolean;
+  qqWsUrl: string;
+  qqAccessToken: string;
+  qqAutoWakeOnMessage: boolean;
+  qqAllowedTargets: string;
   avatar: string;
   petX: number;
   petY: number;

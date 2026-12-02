@@ -19,6 +19,11 @@ import { EidolonLedger } from '../core/ledger.ts';
 import { EidolonRuntime } from '../core/runtime.ts';
 import { validateCue } from '../core/cues.ts';
 import type { AvatarCatalog, Cue, EidolonSettings } from '../core/types.ts';
+import { DefaultOrganRegistry } from '../organs/types.ts';
+import { createSandboxTools, ensureSandboxRoom } from '../organs/sandbox.ts';
+import { createWorldBrowserTools } from '../organs/world-browser.ts';
+import { OneBotQqClient } from '../organs/qq-onebot.ts';
+import { ElectronWorldBrowser } from './world-browser-host.ts';
 import { confinedFile, modelDescriptor, modelFile, readAvatarRegistry } from '../desktop/model-library.ts';
 import { readModelLocations, setModelLocation } from '../desktop/model-locations.ts';
 import { constrainPet, petSize, PetWheelZoom, recoverPet, restorePet, zoomPet } from '../desktop/pet-geometry.ts';
@@ -44,10 +49,43 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 const ledger = new EidolonLedger(join(dataDir, 'eidolon.sqlite3'));
+const organs = new DefaultOrganRegistry();
+const qqClient = new OneBotQqClient();
+let worldBrowser!: ElectronWorldBrowser;
+
 const runtime = new EidolonRuntime({
   ledger,
+  organs,
   enableTimers: !testMode,
 });
+
+function resolveSandboxRoot(): string {
+  const custom = ledger.getSettings().sandboxRoot.trim();
+  return ensureSandboxRoom(custom || join(dataDir, 'sandbox'));
+}
+
+function syncOrgans() {
+  const s = ledger.getSettings();
+  organs.unregisterOrgan('sandbox');
+  organs.unregisterOrgan('browser');
+  organs.unregisterOrgan('qq');
+
+  if (s.sandboxEnabled) {
+    organs.registerAll(createSandboxTools(resolveSandboxRoot));
+  }
+  if (s.worldBrowserEnabled && worldBrowser) {
+    organs.registerAll(createWorldBrowserTools(worldBrowser));
+  }
+  qqClient.configure({
+    enabled: s.qqEnabled && !testMode,
+    wsUrl: s.qqWsUrl,
+    accessToken: s.qqAccessToken,
+    allowedTargets: s.qqAllowedTargets,
+  });
+  if (s.qqEnabled) {
+    organs.registerAll(qqClient.createTools());
+  }
+}
 
 const geometryKeys = ['petX', 'petY', 'petWidth', 'petHeight', 'petScale', 'petMonitor', 'petDpi'] as const;
 const wheelZoom = new PetWheelZoom();
@@ -101,6 +139,13 @@ function buildAppState() {
     memories: ledger.listMemories(branchId),
     goals: ledger.listGoals(branchId),
     avatarRegistry: readAvatarRegistry(root).avatars,
+    world: {
+      sandboxRoot: resolveSandboxRoot(),
+      browser: worldBrowser ? worldBrowser.getState() : { open: false, visible: false, url: '', title: '' },
+      qq: qqClient.getStatus(),
+      qqRecent: qqClient.getRecentMessages(15),
+      tools: organs.listTools().map((t) => ({ name: t.name, organ: t.organ, description: t.description })),
+    },
     ...uiState,
   };
 }
@@ -267,7 +312,8 @@ async function loadPet(id: string, force = false) {
 function petMenu() {
   return Menu.buildFromTemplate([
     { label: '打开 Eidolon 观测站', click: showChat },
-    { label: '立即唤醒一次认知跃迁', click: () => void runtime.triggerWakeup('manual_wake', '从桌宠右键唤醒') },
+    { label: '打开内置世界浏览器', click: () => void worldBrowser.showWindow() },
+    { label: '立即唤醒一次认知探索', click: () => void runtime.triggerWakeup('manual_wake', '从桌宠右键唤醒') },
     { type: 'separator' },
     { label: '放大', click: () => petAction('zoom-in') },
     { label: '缩小', click: () => petAction('zoom-out') },
@@ -282,6 +328,7 @@ function refreshTray() {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: '打开 Eidolon', click: showChat },
+      { label: '打开内置世界浏览器', click: () => void worldBrowser.showWindow() },
       { label: '显示／隐藏 Live2D 桌宠', click: () => (petWin.isVisible() ? petWin.hide() : petWin.showInactive()) },
       { label: '移回屏幕内', click: () => petAction('recover') },
       {
@@ -308,7 +355,6 @@ function refreshTray() {
   );
 }
 
-// Subscribe to EidolonRuntime events
 runtime.on('state_changed', () => publishState());
 runtime.on('transition', (record) => {
   sendAll('eidolon-transition', record);
@@ -333,6 +379,19 @@ runtime.on('error', (err) => {
   publishState();
 });
 
+qqClient.on('status', () => publishState());
+qqClient.on('message', (item) => {
+  publishState();
+  const s = ledger.getSettings();
+  if (s.qqEnabled && s.qqAutoWakeOnMessage && !quitting) {
+    const label = item.messageType === 'group' ? `QQ群(${item.groupId})` : 'QQ私聊';
+    void runtime.injectExternalSignal(
+      `[QQ 实时消息] ${label} ${item.senderName}(${item.userId}): ${item.text}`,
+      { source: 'qq', ...item },
+    );
+  }
+});
+
 function allowSender(event: Electron.IpcMainInvokeEvent, host: 'app' | 'pet') {
   const win = host === 'app' ? chatWin : petWin;
   if (!win || win.isDestroyed() || event.sender.isDestroyed() || event.sender !== win.webContents || event.senderFrame !== event.sender.mainFrame) {
@@ -349,7 +408,6 @@ ipcMain.handle('eidolon:invoke', async (event, command: string, args: any = {}) 
   const isPet = event.sender === petWin?.webContents;
   allowSender(event, isPet ? 'pet' : 'app');
 
-  // --- Pet window commands ---
   if (command === 'avatar_descriptor' && isPet) {
     return {
       ...modelDescriptor(root, dataDir, activeAvatar),
@@ -435,7 +493,6 @@ ipcMain.handle('eidolon:invoke', async (event, command: string, args: any = {}) 
   }
   if (isPet) throw new Error('桌宠窗口无权访问此操作');
 
-  // --- App / Observatory commands ---
   if (command === 'get_state') return buildAppState();
   if (command === 'clear_error') {
     uiState.error = '';
@@ -457,6 +514,25 @@ ipcMain.handle('eidolon:invoke', async (event, command: string, args: any = {}) 
   if (command === 'consolidate_now') {
     uiState.error = '';
     return runtime.triggerWakeup('consolidation_tick', '手动触发睡眠记忆整合');
+  }
+  if (command === 'abort_cycle') {
+    runtime.abortCurrentCycle();
+    return;
+  }
+  if (command === 'open_world_browser') {
+    await worldBrowser.showWindow(typeof args.url === 'string' && args.url.trim() ? args.url.trim() : undefined);
+    publishState();
+    return;
+  }
+  if (command === 'hide_world_browser') {
+    worldBrowser.hideWindow();
+    publishState();
+    return;
+  }
+  if (command === 'open_sandbox_folder') {
+    const dir = resolveSandboxRoot();
+    if (!testMode) await shell.openPath(dir);
+    return dir;
   }
   if (command === 'switch_branch') {
     const snap = runtime.switchBranch(String(args.branchId));
@@ -483,6 +559,7 @@ ipcMain.handle('eidolon:invoke', async (event, command: string, args: any = {}) 
   if (command === 'update_settings') {
     const prevAvatar = ledger.getSettings().avatar;
     const next = runtime.updateSettings(args.patch || {});
+    syncOrgans();
     const isGeom = geometryKeys.some((k) => Object.hasOwn(args.patch || {}, k));
     if (isGeom || Object.hasOwn(args.patch || {}, 'topmost') || Object.hasOwn(args.patch || {}, 'clickThrough')) {
       applyWindowSettings();
@@ -508,8 +585,8 @@ ipcMain.handle('eidolon:invoke', async (event, command: string, args: any = {}) 
   if (command === 'goal_action') {
     const branchId = runtime.getBranchId();
     const headTick = ledger.listTransitions(branchId, 1).at(-1)?.tickSeq ?? 0;
-    const maxGoals = ledger.getSettings().maxActiveGoals;
-    ledger.applyGoalUpdates(branchId, [args.update], headTick, maxGoals);
+    const s = ledger.getSettings();
+    ledger.applyGoalUpdates(branchId, [args.update], headTick, s.unrestrictedAutonomy ? 0 : s.maxActiveGoals);
     publishState();
     return buildAppState();
   }
@@ -536,12 +613,8 @@ ipcMain.handle('eidolon:invoke', async (event, command: string, args: any = {}) 
     return uiState.modelPaths;
   }
   if (command === 'run_experiment') {
-    if (args.kind === 'benchmark') {
-      return runFourGroupBenchmark({ durationHours: 72 });
-    }
-    if (args.kind === 'identity') {
-      return runIdentityProbeExperiment();
-    }
+    if (args.kind === 'benchmark') return runFourGroupBenchmark({ durationHours: 72 });
+    if (args.kind === 'identity') return runIdentityProbeExperiment();
     throw new Error('未知实验类型');
   }
   if (command === 'window_action') {
@@ -611,6 +684,8 @@ async function quit() {
   clearInterval(gazeTimer);
   gazeTimer = undefined;
   globalShortcut.unregisterAll();
+  qqClient.disconnect();
+  worldBrowser?.destroy();
   runtime.stop();
   stopping = (async () => {
     for (const w of BrowserWindow.getAllWindows()) w.destroy();
@@ -635,6 +710,9 @@ if (!app.requestSingleInstanceLock()) {
 
   void app.whenReady().then(async () => {
     protocol.handle('eidolon-app', handleProtocol);
+    worldBrowser = new ElectronWorldBrowser({ testMode, onStateChange: () => publishState() });
+    syncOrgans();
+
     const preload = join(built, 'electron/preload.cjs');
     const icon = join(root, 'assets/icon.ico');
     const webPreferences: Electron.WebPreferences = {
@@ -647,9 +725,9 @@ if (!app.requestSingleInstanceLock()) {
     };
 
     chatWin = new BrowserWindow({
-      width: 920,
+      width: 960,
       height: 780,
-      minWidth: 640,
+      minWidth: 680,
       minHeight: 600,
       show: !testMode,
       frame: false,
@@ -728,7 +806,7 @@ if (!app.requestSingleInstanceLock()) {
     void loadPet(ledger.getSettings().avatar || 'deepseek');
 
     if (testMode) {
-      console.log('[Eidolon smoke] App window & runtime ready');
+      console.log('[Eidolon smoke] App window, organs & runtime ready');
       setTimeout(() => void quit(), 1500);
     }
   });

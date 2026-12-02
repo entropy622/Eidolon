@@ -119,6 +119,7 @@ export async function runFourGroupBenchmark(options: {
       activeEndHour: 23,
       dnd: false,
       autonomousEnabled: true,
+      unrestrictedAutonomy: false,
     });
 
     const runtime = new EidolonRuntime({
