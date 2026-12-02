@@ -26,6 +26,7 @@ import { DefaultOrganRegistry } from '../organs/types.ts';
 import { createSandboxTools, ensureSandboxRoom } from '../organs/sandbox.ts';
 import { createWorldBrowserTools } from '../organs/world-browser.ts';
 import { createHomeTools } from '../organs/home.ts';
+import { createMemoryTools } from '../organs/memory.ts';
 import { OneBotQqClient } from '../organs/qq-onebot.ts';
 import { OfficialQqBotClient } from '../organs/qq-official.ts';
 import { OfficialQqQrBindManager } from '../organs/qq-official-qr.ts';
@@ -85,12 +86,20 @@ function syncOrgans() {
   organs.unregisterOrgan('browser');
   organs.unregisterOrgan('qq');
   organs.unregisterOrgan('home');
+  organs.unregisterOrgan('memory');
 
   organs.registerAll(
     createHomeTools({
       ledger,
       getBranchId: () => runtime.getBranchId(),
       resolveSandboxRoot,
+      onChanged: () => publishState(),
+    }),
+  );
+  organs.registerAll(
+    createMemoryTools({
+      ledger,
+      getBranchId: () => runtime.getBranchId(),
       onChanged: () => publishState(),
     }),
   );
@@ -126,7 +135,7 @@ function syncOrgans() {
       allowedTargets: s.qqAllowedTargets,
     });
     if (s.qqEnabled) {
-      organs.registerAll(qqClient.createTools());
+      organs.registerAll(qqClient.createTools({ resolveSandboxRoot }));
     }
   }
 }

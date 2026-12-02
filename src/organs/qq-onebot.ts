@@ -1,6 +1,65 @@
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { extname, join } from 'node:path';
 import type { ToolDefinition } from './types.ts';
+import { confineToRoom, ensureSandboxRoom } from './sandbox.ts';
+
+export const QQ_FACE_MAP: Record<string, number> = {
+  微笑: 14,
+  撇嘴: 1,
+  色: 2,
+  发呆: 3,
+  得意: 4,
+  流泪: 5,
+  害羞: 6,
+  闭嘴: 7,
+  睡: 8,
+  大哭: 9,
+  尴尬: 10,
+  发怒: 11,
+  调皮: 12,
+  呲牙: 13,
+  惊讶: 0,
+  偷笑: 20,
+  可爱: 21,
+  傲慢: 23,
+  困: 25,
+  惊恐: 26,
+  流汗: 27,
+  憨笑: 28,
+  奋斗: 30,
+  疑问: 32,
+  嘘: 33,
+  晕: 34,
+  敲打: 38,
+  再见: 39,
+  鼓掌: 99,
+  坏笑: 101,
+  委屈: 106,
+  阴险: 108,
+  亲亲: 109,
+  可怜: 111,
+  爱心: 66,
+  赞: 76,
+  握手: 78,
+  胜利: 79,
+  抱拳: 118,
+  ok: 124,
+  滑稽: 178,
+  笑哭: 182,
+  斜眼笑: 178,
+  捂脸: 264,
+  狗头: 277,
+  吃瓜: 271,
+  加油: 272,
+  打call: 311,
+  思考: 297,
+  托腮: 298,
+  摸鱼: 285,
+  裂开: 265,
+  敬礼: 299,
+};
 
 export interface QqMessageItem {
   id: string;
@@ -123,12 +182,19 @@ export class OneBotQqClient extends EventEmitter {
             return;
           }
           if (data.post_type === 'message') {
-            const text =
-              typeof data.raw_message === 'string' && data.raw_message
+            const text = Array.isArray(data.message)
+              ? data.message
+                  .map((seg: any) => {
+                    if (seg.type === 'text') return seg.data?.text ?? '';
+                    if (seg.type === 'image') return `[图片${seg.data?.url ? `: ${seg.data.url}` : ''}]`;
+                    if (seg.type === 'face') return `[QQ表情:${seg.data?.id ?? ''}]`;
+                    if (seg.type === 'at') return `@${seg.data?.qq ?? ''}`;
+                    return `[${seg.type}]`;
+                  })
+                  .join('')
+              : typeof data.raw_message === 'string' && data.raw_message
                 ? data.raw_message
-                : Array.isArray(data.message)
-                  ? data.message.map((seg: any) => (seg.type === 'text' ? seg.data?.text ?? '' : `[${seg.type}]`)).join('')
-                  : String(data.message ?? '');
+                : String(data.message ?? '');
             const item: QqMessageItem = {
               id: String(data.message_id ?? randomUUID()),
               messageType: data.message_type === 'group' ? 'group' : 'private',
@@ -202,7 +268,8 @@ export class OneBotQqClient extends EventEmitter {
     });
   }
 
-  createTools(): ToolDefinition[] {
+  createTools(options?: { resolveSandboxRoot?: () => string }): ToolDefinition[] {
+    const resolveRoom = options?.resolveSandboxRoot;
     return [
       {
         name: 'qq_read_recent',
@@ -303,6 +370,146 @@ export class OneBotQqClient extends EventEmitter {
           }
           await this.callAction('send_private_msg', { user_id: Number(targetId), message: text });
           return `已向 QQ 好友 ${targetId} 发送私聊消息。`;
+        },
+      },
+      {
+        name: 'qq_send_image',
+        organ: 'qq',
+        description:
+          '向指定 QQ 群或好友发送表情包 / 图片！可发你沙盒里的图片（如 stickers/xxx.png、album/shot-xxx.jpg，甚至是你刚用 sandbox_python 现画的表情包！），也可直接传公开图片 URL；支持附带配文，并可勾选 asSticker 当表情包发出！',
+        parameters: {
+          targetType: '必填："private" 或 "group"',
+          targetId: '必填，对方 QQ 号或群号',
+          source: '必填，沙盒内图片相对路径（如 "stickers/fish.png" / "album/shot-1.jpg"）或 http(s):// 图片链接',
+          caption: '可选，顺便附带发送的一句话文字',
+          asSticker: '可选布尔值，true 表示以动画/自定义表情包形式发送（默认 false）',
+        },
+        execute: async (args) => {
+          const targetType = String(args.targetType ?? 'private');
+          const targetId = String(args.targetId ?? '').trim();
+          const source = String(args.source ?? '').trim();
+          const caption = String(args.caption ?? '').trim();
+          const asSticker = args.asSticker === true;
+          if (!targetId || !source) throw new Error('targetId 和 source 不能为空');
+          if (!this.isTargetAllowed(targetId)) {
+            throw new Error(`目标 ${targetId} 不在用户设置的 QQ 白名单内`);
+          }
+
+          let fileSpec: string;
+          if (/^https?:\/\//i.test(source)) {
+            fileSpec = source;
+          } else {
+            if (!resolveRoom) throw new Error('当前未挂载沙盒房间，无法读取本地图片');
+            const root = ensureSandboxRoom(resolveRoom());
+            const full = confineToRoom(root, source);
+            if (!existsSync(full)) throw new Error(`沙盒中找不到图片文件：${source}`);
+            if (statSync(full).size > 15 * 1024 * 1024) throw new Error('图片超过 15MB 上限');
+            fileSpec = `base64://${readFileSync(full).toString('base64')}`;
+          }
+
+          const segments: Array<{ type: string; data: Record<string, unknown> }> = [];
+          if (caption) segments.push({ type: 'text', data: { text: caption } });
+          segments.push({
+            type: 'image',
+            data: {
+              file: fileSpec,
+              ...(asSticker ? { sub_type: 1, summary: '[动画表情]' } : {}),
+            },
+          });
+
+          if (targetType === 'group') {
+            await this.callAction('send_group_msg', { group_id: Number(targetId), message: segments }, 20_000);
+            return `已向 QQ 群 ${targetId} 发送${asSticker ? '表情包' : '图片'}（${source}）。`;
+          }
+          await this.callAction('send_private_msg', { user_id: Number(targetId), message: segments }, 20_000);
+          return `已向 QQ 好友 ${targetId} 发送${asSticker ? '表情包' : '图片'}（${source}）。`;
+        },
+      },
+      {
+        name: 'qq_send_face',
+        organ: 'qq',
+        description:
+          '向指定 QQ 群或好友发送 QQ 原生小黄脸表情（可附带文字）！支持中文名如：狗头、捂脸、偷笑、滑稽、笑哭、爱心、思考、吃瓜、摸鱼、裂开、打call、赞、微笑、可爱、委屈，或直接填数字表情 ID。',
+        parameters: {
+          targetType: '必填："private" 或 "group"',
+          targetId: '必填，对方 QQ 号或群号',
+          face: '必填，表情中文名（如 "狗头"、"捂脸"、"摸鱼"）或数字 ID（如 277）',
+          text: '可选，搭配表情一起发出的文字',
+        },
+        execute: async (args) => {
+          const targetType = String(args.targetType ?? 'private');
+          const targetId = String(args.targetId ?? '').trim();
+          const faceRaw = String(args.face ?? '').trim();
+          const text = String(args.text ?? '').trim();
+          if (!targetId || !faceRaw) throw new Error('targetId 和 face 不能为空');
+          if (!this.isTargetAllowed(targetId)) {
+            throw new Error(`目标 ${targetId} 不在用户设置的 QQ 白名单内`);
+          }
+          const faceId = /^\d+$/.test(faceRaw) ? Number(faceRaw) : QQ_FACE_MAP[faceRaw] ?? QQ_FACE_MAP[faceRaw.toLowerCase()];
+          if (faceId === undefined) {
+            throw new Error(`未识别的表情「${faceRaw}」，支持：${Object.keys(QQ_FACE_MAP).join('、')}，或直接传数字 ID`);
+          }
+          const segments: Array<{ type: string; data: Record<string, unknown> }> = [];
+          if (text) segments.push({ type: 'text', data: { text } });
+          segments.push({ type: 'face', data: { id: String(faceId) } });
+          if (targetType === 'group') {
+            await this.callAction('send_group_msg', { group_id: Number(targetId), message: segments });
+            return `已向 QQ 群 ${targetId} 发送表情 [${faceRaw}(id=${faceId})]。`;
+          }
+          await this.callAction('send_private_msg', { user_id: Number(targetId), message: segments });
+          return `已向 QQ 好友 ${targetId} 发送表情 [${faceRaw}(id=${faceId})]。`;
+        },
+      },
+      {
+        name: 'qq_list_stickers',
+        organ: 'qq',
+        description: '查看你沙盒里收藏的表情包（stickers/）和相册截图（album/），方便挑一张用 qq_send_image 发给朋友！',
+        parameters: {},
+        execute: async () => {
+          if (!resolveRoom) return '当前未挂载沙盒房间。';
+          const root = ensureSandboxRoom(resolveRoom());
+          const imgExts = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
+          const scan = (sub: string) => {
+            const dir = join(root, sub);
+            if (!existsSync(dir)) return [];
+            return readdirSync(dir)
+              .filter((f) => imgExts.has(extname(f).toLowerCase()))
+              .map((f) => `${sub}/${f}`);
+          };
+          const stickers = scan('stickers');
+          const album = scan('album').slice(-15);
+          return [
+            `【表情包收藏夹 stickers/ (${stickers.length} 张)】`,
+            stickers.length ? stickers.join('\n') : '(空——可以用 sandbox_download_file 收藏网图，或用 sandbox_python 自己画一张！)',
+            '',
+            `【最近相册截图 album/ (${album.length} 张)】`,
+            album.length ? album.join('\n') : '(空)',
+          ].join('\n');
+        },
+      },
+      {
+        name: 'qq_poke',
+        organ: 'qq',
+        description: '在 QQ 群或私聊里俏皮地「戳一戳」某人',
+        parameters: {
+          targetType: '必填："private" 或 "group"',
+          userId: '必填，被戳人的 QQ 号',
+          groupId: '群聊戳一戳时必填，QQ 群号',
+        },
+        execute: async (args) => {
+          const targetType = String(args.targetType ?? 'private');
+          const userId = Number(args.userId);
+          if (!Number.isFinite(userId)) throw new Error('userId 必须是数字 QQ 号');
+          if (targetType === 'group') {
+            const groupId = Number(args.groupId);
+            if (!Number.isFinite(groupId)) throw new Error('群聊戳一戳必须提供数字 groupId');
+            if (!this.isTargetAllowed(String(groupId))) throw new Error(`群 ${groupId} 不在白名单内`);
+            await this.callAction('group_poke', { group_id: groupId, user_id: userId });
+            return `已在群 ${groupId} 里戳了戳 ${userId}！`;
+          }
+          if (!this.isTargetAllowed(String(userId))) throw new Error(`好友 ${userId} 不在白名单内`);
+          await this.callAction('friend_poke', { user_id: userId });
+          return `已私聊戳了戳好友 ${userId}！`;
         },
       },
     ];

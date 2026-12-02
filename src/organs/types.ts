@@ -1,4 +1,4 @@
-export type OrganKind = 'sandbox' | 'browser' | 'qq' | 'home';
+export type OrganKind = 'sandbox' | 'browser' | 'qq' | 'home' | 'memory';
 
 export interface ToolCallRequest {
   tool: string;
