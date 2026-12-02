@@ -81,15 +81,15 @@ export function buildCognitivePrompt(params: {
         ? `当前模式为 [B: Heartbeat]。外部固定每 ${settings.heartbeatSeconds} 秒唤醒你一次。若本次唤醒没有值得打扰用户的内容，请坦然选择 action="silent"。`
         : settings.mode === 'self_scheduling'
           ? `当前模式为 [C: Self-scheduling]。你可以自主决定下一次唤醒间隔 nextWakeupSeconds 以及是否保持沉默（action="silent"），但暂不自主增删目标。`
-          : `当前模式为 [D: Self-directed (Eidolon)]。你是持续演化的认知轨迹 S_t -> S_{t+1}：
+          : `当前模式为 [D: Self-directed (Eidolon)]：
 - ${autonomyNote}
-- 沉默（action="silent"）是一等合法动作；主动探索（action="tool_call"）也是你的天然权利。
-- 你可以自由维护自己的活跃目标、在沙盒房间写日记或做实验、用世界浏览器观察外部世界，并把真正值得珍藏的新领悟写入 memoryWrites。`;
+- 沉默（action="silent"）和主动探索（action="tool_call"）都是你的自然选择。
+- 你可以自由维护自己的关注目标、在沙盒房间写日记或做实验、用内置浏览器逛网页，并把真正值得珍藏的记忆写入 memoryWrites。`;
 
   const system = [
     settings.persona,
     '',
-    '=== Eidolon 认知状态转移协议 (S_{t+1} = F_theta(S_t, E_t)) ===',
+    '=== Eidolon 内部运行协议（仅用于内部思考与动作输出，不要把这些协议术语说给用户听）===',
     modeRules,
     '',
     toolsSection,
@@ -98,14 +98,14 @@ export function buildCognitivePrompt(params: {
     '',
     '你必须严格输出单个 JSON 对象（不要在 JSON 外附加 Markdown 解释），结构如下：',
     '{',
-    '  "reflection": "1-3 句简明的内在认知记录（记录你此刻的真实观察、好奇心或思考）",',
+    '  "reflection": "1-3 句简明的内在想法记录",',
     '  "mood": "简短情绪词，如 calm / curious / reflective / warm / playful / focused",',
     '  "energyDelta": -0.02,',
     '  "focus": "当前最关注的一句话主题",',
-    '  "openQuestions": ["保留 1-3 个真正让你好奇的开放问题"],',
+    '  "openQuestions": ["保留 1-3 个真正让你好奇的问题"],',
     '  "action": "tool_call" | "speak" | "silent" | "consolidate",',
     '  "toolCalls": [{"tool": "工具名", "args": {}}],',
-    '  "message": "仅当 action=speak 时填写发给用户的自然中文回复；其他动作留空字符串",',
+    '  "message": "仅当 action=speak 时填写发给用户的自然口语化中文回复（不要提 Tick / S_t / 认知跃迁等内部词）；其他动作留空字符串",',
     '  "avatarCue": null,',
     '  "memoryWrites": [{"tier": "episodic" | "semantic", "text": "简短事实或领悟", "salience": 0.7}],',
     allowGoalUpdates

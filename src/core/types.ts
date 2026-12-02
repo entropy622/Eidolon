@@ -22,6 +22,14 @@ export type ProviderId =
   | 'openai'
   | 'anthropic'
   | 'gemini'
+  | 'openrouter'
+  | 'siliconflow'
+  | 'qwen'
+  | 'moonshot'
+  | 'zhipu'
+  | 'hunyuan'
+  | 'volcengine'
+  | 'ollama'
   | 'custom';
 
 export interface ModelSpec {

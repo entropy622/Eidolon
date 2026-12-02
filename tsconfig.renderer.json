@@ -19,6 +19,7 @@
     "src/renderer/**/*.ts",
     "src/renderer/**/*.tsx",
     "src/core/types.ts",
+    "src/core/providers.ts",
     "src/core/cues.ts",
     "src/desktop/pet-geometry.ts"
   ]

@@ -18,7 +18,9 @@ import { homedir } from 'node:os';
 import { EidolonLedger } from '../core/ledger.ts';
 import { EidolonRuntime } from '../core/runtime.ts';
 import { validateCue } from '../core/cues.ts';
-import type { AvatarCatalog, Cue, EidolonSettings } from '../core/types.ts';
+import { ensureEnvTemplate, envFilePathOf, listDetectedEnvKeys, loadEidolonEnv } from '../core/env.ts';
+import { testModelConnection } from '../core/llm.ts';
+import type { AvatarCatalog, Cue, EidolonSettings, ModelSpec } from '../core/types.ts';
 import { DefaultOrganRegistry } from '../organs/types.ts';
 import { createSandboxTools, ensureSandboxRoom } from '../organs/sandbox.ts';
 import { createWorldBrowserTools } from '../organs/world-browser.ts';
@@ -36,6 +38,7 @@ const root = resolve(process.env.EIDOLON_ROOT || resolve(__dirname, '../..'));
 const built = join(root, 'build');
 const dataDir = resolve(process.env.EIDOLON_HOME || join(homedir(), '.eidolon'));
 mkdirSync(dataDir, { recursive: true });
+loadEidolonEnv(dataDir);
 
 if (process.env.EIDOLON_USER_DATA) app.setPath('userData', process.env.EIDOLON_USER_DATA);
 app.setName('Eidolon');
@@ -132,6 +135,7 @@ function sendAll(channel: string, payload: unknown) {
 function buildAppState() {
   const snap = runtime.getSnapshot();
   const branchId = snap.activeBranchId;
+  const qqBridgeExe = join(dataDir, 'qq-bridge', 'LuckyLillia', 'LuckyLillia.exe');
   return {
     snapshot: snap,
     messages: ledger.listChatMessages(branchId, 120),
@@ -139,11 +143,15 @@ function buildAppState() {
     memories: ledger.listMemories(branchId),
     goals: ledger.listGoals(branchId),
     avatarRegistry: readAvatarRegistry(root).avatars,
+    envKeys: listDetectedEnvKeys(),
+    envFilePath: envFilePathOf(dataDir),
     world: {
       sandboxRoot: resolveSandboxRoot(),
       browser: worldBrowser ? worldBrowser.getState() : { open: false, visible: false, url: '', title: '' },
       qq: qqClient.getStatus(),
       qqRecent: qqClient.getRecentMessages(15),
+      qqBridgeInstalled: existsSync(qqBridgeExe),
+      qqBridgeExe,
       tools: organs.listTools().map((t) => ({ name: t.name, organ: t.organ, description: t.description })),
     },
     ...uiState,
@@ -311,9 +319,9 @@ async function loadPet(id: string, force = false) {
 
 function petMenu() {
   return Menu.buildFromTemplate([
-    { label: '打开 Eidolon 观测站', click: showChat },
-    { label: '打开内置世界浏览器', click: () => void worldBrowser.showWindow() },
-    { label: '立即唤醒一次认知探索', click: () => void runtime.triggerWakeup('manual_wake', '从桌宠右键唤醒') },
+    { label: '打开 Eidolon', click: showChat },
+    { label: '打开内置浏览器', click: () => void worldBrowser.showWindow() },
+    { label: '叫她现在醒来看看', click: () => void runtime.triggerWakeup('manual_wake', '从桌宠右键唤醒') },
     { type: 'separator' },
     { label: '放大', click: () => petAction('zoom-in') },
     { label: '缩小', click: () => petAction('zoom-out') },
@@ -534,6 +542,37 @@ ipcMain.handle('eidolon:invoke', async (event, command: string, args: any = {}) 
     const dir = resolveSandboxRoot();
     if (!testMode) await shell.openPath(dir);
     return dir;
+  }
+  if (command === 'open_env_file') {
+    const file = ensureEnvTemplate(dataDir);
+    if (!testMode) await shell.openPath(file);
+    return file;
+  }
+  if (command === 'reload_env_file') {
+    loadEidolonEnv(dataDir, { override: true });
+    publishState();
+    return listDetectedEnvKeys();
+  }
+  if (command === 'test_llm_connection') {
+    loadEidolonEnv(dataDir, { override: true });
+    const s = ledger.getSettings();
+    const spec: ModelSpec = {
+      provider: (args.provider || s.provider) as ModelSpec['provider'],
+      model: String(args.model ?? s.model),
+      baseUrl: String(args.baseUrl ?? s.baseUrl),
+      apiKey: String(args.apiKey ?? s.apiKey),
+      temperature: s.temperature,
+      maxTokens: 64,
+    };
+    return testModelConnection(spec);
+  }
+  if (command === 'launch_qq_bridge') {
+    const exe = join(dataDir, 'qq-bridge', 'LuckyLillia', 'LuckyLillia.exe');
+    if (!existsSync(exe)) {
+      throw new Error('未找到本地 QQ 桥接程序（LuckyLillia.exe）');
+    }
+    if (!testMode) await shell.openPath(exe);
+    return exe;
   }
   if (command === 'switch_branch') {
     const snap = runtime.switchBranch(String(args.branchId));

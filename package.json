@@ -18,6 +18,11 @@
     "exp:identity": "node scripts/run-experiments.mjs identity"
   },
   "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.113",
+    "@ai-sdk/google": "^4.0.130",
+    "@ai-sdk/openai": "^4.0.127",
+    "@ai-sdk/openai-compatible": "^3.0.98",
+    "ai": "^7.0.187",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
