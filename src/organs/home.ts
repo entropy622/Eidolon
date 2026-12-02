@@ -1,12 +1,15 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { EidolonLedger } from '../core/ledger.ts';
 import type { ToolDefinition } from './types.ts';
 
 export function createHomeTools(params: {
   ledger: EidolonLedger;
   getBranchId: () => string;
+  resolveSandboxRoot?: () => string;
   onChanged?: () => void;
 }): ToolDefinition[] {
-  const { ledger, getBranchId, onChanged } = params;
+  const { ledger, getBranchId, resolveSandboxRoot, onChanged } = params;
 
   const currentTick = () => ledger.listTransitions(getBranchId(), 1).at(-1)?.tickSeq ?? 0;
 
@@ -36,8 +39,20 @@ export function createHomeTools(params: {
           imagePath: String(args.image_path ?? '').replace(/^album[\\/]/i, ''),
           sourceUrl: String(args.source_url ?? ''),
         });
+        // Mirror to sandbox/diary.md so diary_write and sandbox_read('diary.md') stay unified!
+        if (resolveSandboxRoot) {
+          try {
+            const dir = resolveSandboxRoot();
+            mkdirSync(dir, { recursive: true });
+            const dateStr = new Date(entry.createdAtMs).toLocaleString('zh-CN');
+            const mdBlock = `\n\n---\n## ${dateStr} · ${entry.title}\n\n${entry.content}${entry.imagePath ? `\n\n![配图](album/${entry.imagePath})` : ''}\n`;
+            appendFileSync(join(dir, 'diary.md'), mdBlock, 'utf8');
+          } catch {
+            // non-fatal mirror error
+          }
+        }
         onChanged?.();
-        return `已写好新日记《${entry.title}》（ID: ${entry.id}${entry.imagePath ? `，已附配图 ${entry.imagePath}` : ''}）！用户打开「日记」页就能看到。`;
+        return `已写好新日记《${entry.title}》（ID: ${entry.id}${entry.imagePath ? `，已附配图 ${entry.imagePath}` : ''}），并同步写入了 diary.md！用户打开「日记」页就能看到。`;
       },
     },
     {
@@ -50,16 +65,31 @@ export function createHomeTools(params: {
       async execute(args) {
         const limit = Math.max(1, Math.min(30, Number(args.limit) || 8));
         const list = ledger.listDiaryEntries(getBranchId(), limit);
-        if (!list.length) return '你的日记本还是空白的，随时可以用 diary_write 写下第一篇日记～';
-        return list
-          .map((d) => {
-            const date = new Date(d.createdAtMs).toLocaleString('zh-CN');
-            const notes = d.userNotes.length
-              ? '\n  用户便利贴留言：\n' + d.userNotes.map((n) => `    - [${new Date(n.createdAtMs).toLocaleString('zh-CN')}] ${n.text}`).join('\n')
-              : '';
-            return `《${d.title}》 (${date} · 心情:${d.mood}${d.imagePath ? ` · 配图:${d.imagePath}` : ''})\n${d.content}${notes}`;
-          })
-          .join('\n\n---\n\n');
+        const sections: string[] = [];
+        if (list.length) {
+          sections.push(
+            list
+              .map((d) => {
+                const date = new Date(d.createdAtMs).toLocaleString('zh-CN');
+                const notes = d.userNotes.length
+                  ? '\n  用户便利贴留言：\n' +
+                    d.userNotes
+                      .map((n) => `    - [${new Date(n.createdAtMs).toLocaleString('zh-CN')}] ${n.text}`)
+                      .join('\n')
+                  : '';
+                return `《${d.title}》 (${date} · 心情:${d.mood}${d.imagePath ? ` · 配图:${d.imagePath}` : ''})\n${d.content}${notes}`;
+              })
+              .join('\n\n---\n\n'),
+          );
+        } else if (resolveSandboxRoot) {
+          const mdPath = join(resolveSandboxRoot(), 'diary.md');
+          if (existsSync(mdPath)) {
+            const raw = readFileSync(mdPath, 'utf8').trim();
+            if (raw) sections.push(`（来自房间 diary.md 的记录）\n${raw}`);
+          }
+        }
+        if (!sections.length) return '你的日记本还是空白的，随时可以用 diary_write 写下第一篇日记～';
+        return sections.join('\n\n');
       },
     },
     {

@@ -89,6 +89,7 @@ function syncOrgans() {
     createHomeTools({
       ledger,
       getBranchId: () => runtime.getBranchId(),
+      resolveSandboxRoot,
       onChanged: () => publishState(),
     }),
   );

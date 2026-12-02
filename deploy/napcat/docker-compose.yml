@@ -3,18 +3,26 @@ services:
     image: lmq8267/napcat:v4.18.38
     container_name: eidolon-napcat
     restart: unless-stopped
+    init: true
+    shm_size: "1gb"
+    tty: true
+    stdin_open: true
+    command: ["/bin/bash", "-c", "rm -f /tmp/.X1-lock && cd /app && exec xvfb-run -a env LD_PRELOAD=/app/libnapcat_launcher.so /opt/QQ/qq --no-sandbox --disable-gpu"]
     environment:
       - TZ=Asia/Shanghai
-      - NAPCAT_UID=${NAPCAT_UID:-1000}
-      - NAPCAT_GID=${NAPCAT_GID:-1000}
     ports:
-      # OneBot v11 Forward WebSocket (务必在 NapCat WebUI 里配置强 Access Token！)
+      # OneBot v11 Forward WebSocket (若开放到公网，务必在 NapCat WebUI 里配置强 Access Token！)
       - "3001:3001"
-      # WebUI 仅监听本机回环；在 GCP 云服务器上通过 SSH 隧道访问：
-      #   ssh -L 6099:127.0.0.1:6099 <user>@<GCP_IP>
+      # WebUI 仅监听本机回环；在云服务器上通过 SSH 隧道访问：
+      #   ssh -L 6099:127.0.0.1:6099 <user>@<SERVER_IP>
       # 然后本机浏览器打开 http://127.0.0.1:6099/webui
       - "127.0.0.1:6099:6099"
     volumes:
-      - ./data/qq:/app/.config/QQ
-      - ./data/config:/app/napcat/config
-      - ./data/plugins:/app/napcat/plugins
+      - napcat_qq:/root/.config/QQ
+      - napcat_config:/app/napcat/config
+      - napcat_plugins:/app/napcat/plugins
+
+volumes:
+  napcat_qq:
+  napcat_config:
+  napcat_plugins:
