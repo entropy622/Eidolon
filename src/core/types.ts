@@ -248,6 +248,7 @@ export interface EidolonSettings {
   qqAutoWakeOnMessage: boolean;
   qqAllowedTargets: string;
   qqAllowPrivate: boolean;
+  qqAdminIds: string;
   avatar: string;
   petX: number;
   petY: number;

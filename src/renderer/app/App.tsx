@@ -873,6 +873,10 @@ export function App() {
                         <span>收发白名单（QQ 群号 / 好友号，逗号分隔；留空 = 不限制；填写后非白名单群聊既不接收也不回复）</span>
                         <input value={settingsDraft.qqAllowedTargets} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqAllowedTargets: e.target.value })} placeholder="例如：123456789, 987654321（留空表示不加限制）" />
                       </label>
+                      <label className="field" style={{ gridColumn: '1 / -1' }}>
+                        <span>管理员 / 主人 QQ 名单（逗号分隔；群聊中自动认证为 [主人/管理员]，关闭非管理员私聊时仍可私聊她）</span>
+                        <input value={settingsDraft.qqAdminIds} onChange={(e) => setSettingsDraft({ ...settingsDraft, qqAdminIds: e.target.value })} placeholder="例如：10001（留空表示不设置管理员）" />
+                      </label>
                     </div>
                   </>
                 )}
@@ -915,6 +919,7 @@ export function App() {
                           qqAutoWakeOnMessage: settingsDraft.qqAutoWakeOnMessage,
                           qqAllowedTargets: settingsDraft.qqAllowedTargets,
                           qqAllowPrivate: settingsDraft.qqAllowPrivate,
+                          qqAdminIds: settingsDraft.qqAdminIds,
                         },
                         settingsDraft.qqMode === 'official' ? 'QQ 官方机器人配置已保存，正在直连…' : 'OneBot v11 配置已保存，正在连接…',
                       )

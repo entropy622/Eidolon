@@ -282,12 +282,13 @@ test('QQ bidirectional allowlist, private-DM gate, and runtime prompt-injection 
     accessToken: '',
     allowedTargets: '10001, 10002',
     allowPrivate: false,
+    adminIds: '777777',
   });
 
   const now = Date.now();
-  // Incoming enforcement: allowed group passes, blocked group & private DM are dropped immediately
+  // Incoming enforcement: allowed group passes, blocked group & stranger DM are dropped, verified admin DM passes!
   assert.equal(
-    client.ingestMessage({ id: 'a1', messageType: 'group', groupId: '10001', userId: '501', senderName: '朋友', text: '嗨', timeMs: now }),
+    client.ingestMessage({ id: 'a1', messageType: 'group', groupId: '10001', userId: '777777', senderName: '主人', text: '嗨', timeMs: now }),
     true,
   );
   assert.equal(
@@ -298,13 +299,20 @@ test('QQ bidirectional allowlist, private-DM gate, and runtime prompt-injection 
     client.ingestMessage({ id: 'a3', messageType: 'private', userId: '503', senderName: '陌生私聊', text: '加个好友', timeMs: now }),
     false,
   );
-  assert.equal(client.getRecentMessages(20).length, 1);
+  assert.equal(
+    client.ingestMessage({ id: 'a4', messageType: 'private', userId: '777777', senderName: '主人', text: '私聊喊你', timeMs: now }),
+    true,
+  );
+  assert.equal(client.getRecentMessages(20).length, 2);
+  assert.match(client.getChannelTranscript('group:10001', 10), /主人\(777777\)\[主人\/管理员\]/);
 
   // Outgoing & history enforcement
   const registry = new DefaultOrganRegistry();
   registry.registerAll(client.createTools());
   const okSend = await registry.execute('qq_send_message', { targetType: 'group', targetId: '10002', text: '你好' });
   assert.equal(okSend.ok, true);
+  const okAdminDm = await registry.execute('qq_send_message', { targetType: 'private', targetId: '777777', text: '收到主人！' });
+  assert.equal(okAdminDm.ok, true);
   const blockedGroup = await registry.execute('qq_send_message', { targetType: 'group', targetId: '99999', text: '你好' });
   assert.equal(blockedGroup.ok, false);
   const blockedHistory = await registry.execute('qq_get_group_history', { groupId: '99999' });

@@ -407,10 +407,14 @@ export class EidolonRuntime extends EventEmitter {
     }
 
     const isExternalSignal = event.kind === 'external_signal';
+    const evMeta = (event.metadata ?? {}) as Record<string, unknown>;
+    const isVerifiedAdminPrivate =
+      isExternalSignal && evMeta.channelType === 'private' && evMeta.fromAdminOnly === true;
+    const enforceExternalToolBlock = isExternalSignal && !isVerifiedAdminPrivate;
     // Keep full tool list in system prompt for 100% KV-cache stability across event kinds;
     // security is still strictly enforced via runtime hard-blocking below + dynamic tail notice.
     const availableTools = this.organs?.listTools() ?? [];
-    const restrictedTools = isExternalSignal ? [...EXTERNAL_BLOCKED_TOOLS] : [];
+    const restrictedTools = enforceExternalToolBlock ? [...EXTERNAL_BLOCKED_TOOLS] : [];
     const cycleWorldDashboard = this.getWorldDashboard?.();
     const workingObservations: Array<{ record: ToolCallRecord; fullOutput: string; imageDataUrl?: string }> = [];
     const interjectedUserMessages: Array<{ text: string; wallClockMs: number }> = [];
@@ -541,7 +545,7 @@ export class EidolonRuntime extends EventEmitter {
         this.emitSnapshot();
 
         const exec =
-          isExternalSignal && EXTERNAL_BLOCKED_TOOLS.has(req.tool)
+          enforceExternalToolBlock && EXTERNAL_BLOCKED_TOOLS.has(req.tool)
             ? {
                 ok: false,
                 organ: 'sandbox' as const,

@@ -97,6 +97,7 @@ const runtime = new EidolonRuntime({
             ? '亮着（已连接）'
             : '灭着（未连接或正在重连）',
         selfId: 'selfId' in qqStatus ? qqStatus.selfId : '',
+        adminIds: !isOfficial ? qqClient.getAdminIds() : [],
         allowedTargets: allowedSummary,
         allowPrivate: s.qqAllowPrivate !== false,
         bufferedMessages: qqStatus.bufferedMessages,
@@ -155,7 +156,7 @@ function syncOrgans() {
     organs.registerAll(createWorldBrowserTools(worldBrowser, { resolveAlbumDir }));
   }
   if (s.qqEnabled && s.qqMode === 'official') {
-    qqClient.configure({ enabled: false, wsUrl: s.qqWsUrl, accessToken: s.qqAccessToken, allowedTargets: s.qqAllowedTargets, allowPrivate: s.qqAllowPrivate !== false });
+    qqClient.configure({ enabled: false, wsUrl: s.qqWsUrl, accessToken: s.qqAccessToken, allowedTargets: s.qqAllowedTargets, allowPrivate: s.qqAllowPrivate !== false, adminIds: s.qqAdminIds });
     officialQqClient.configure({
       enabled: !testMode,
       appId: s.qqBotAppId,
@@ -178,6 +179,7 @@ function syncOrgans() {
       accessToken: s.qqAccessToken,
       allowedTargets: s.qqAllowedTargets,
       allowPrivate: s.qqAllowPrivate !== false,
+      adminIds: s.qqAdminIds,
     });
     if (s.qqEnabled) {
       organs.registerAll(qqClient.createTools({ resolveSandboxRoot }));
@@ -509,9 +511,16 @@ const qqCoalescer = new QqChannelCoalescer({
       if (!s.qqEnabled || s.qqMode !== 'onebot' || !s.qqAutoWakeOnMessage || quitting) return;
       if (!qqClient.isChannelAllowed(batch.channelType, batch.targetId)) return;
       const lines = batch.items
-        .map((m) => `${m.senderName}(${m.userId}): ${m.text}`)
+        .map((m) => `${m.senderName}(${m.userId})${qqClient.isAdmin(m.userId) ? '[主人/管理员]' : ''}: ${m.text}`)
         .join('\n');
-      const injectionSignals = detectPromptInjectionSignals(lines);
+      const nonAdminText = batch.items
+        .filter((m) => !qqClient.isAdmin(m.userId))
+        .map((m) => m.text)
+        .join('\n');
+      const injectionSignals = nonAdminText ? detectPromptInjectionSignals(nonAdminText) : [];
+      const adminIds = qqClient.getAdminIds();
+      const hasAdminMessage = batch.items.some((m) => qqClient.isAdmin(m.userId));
+      const fromAdminOnly = batch.items.length > 0 && batch.items.every((m) => qqClient.isAdmin(m.userId));
       const imageUrls = batch.items.flatMap((m) => m.imageUrls ?? []);
       const incomingImages = imageUrls.length > 0 ? await fetchQqImagesAsDataUrls(imageUrls, 2) : [];
       const summary = `[QQ 实时消息 · ${batch.channelLabel}${batch.mentionsSelf ? ' · 有人@你' : ''}]\n${lines}`;
@@ -523,12 +532,16 @@ const qqCoalescer = new QqChannelCoalescer({
         channelName: batch.channelName,
         channelLabel: batch.channelLabel,
         selfId: qqClient.getStatus().selfId,
+        adminIds,
+        hasAdminMessage,
+        fromAdminOnly,
         mentionsSelf: batch.mentionsSelf,
         ...(injectionSignals.length > 0 ? { injectionSignals } : {}),
         ...(incomingImages.length > 0 ? { incomingImages } : {}),
         newMessages: batch.items.map((m) => ({
           senderName: m.senderName,
           userId: m.userId,
+          isAdmin: qqClient.isAdmin(m.userId),
           text: m.text,
           time: new Date(m.timeMs).toLocaleTimeString('zh-CN'),
         })),

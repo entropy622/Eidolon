@@ -72,6 +72,7 @@ export const DEFAULT_SETTINGS: EidolonSettings = {
   qqAutoWakeOnMessage: true,
   qqAllowedTargets: '',
   qqAllowPrivate: true,
+  qqAdminIds: '',
   avatar: 'deepseek',
   petX: 1100,
   petY: 400,

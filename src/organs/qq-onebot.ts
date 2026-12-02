@@ -214,7 +214,8 @@ export interface OneBotConfig {
   wsUrl: string;
   accessToken: string;
   allowedTargets: string; // comma-separated user/group IDs; empty = unrestricted!
-  allowPrivate?: boolean; // default true; when false, blocks all QQ private DMs bidirectionally
+  allowPrivate?: boolean; // default true; when false, blocks non-admin QQ private DMs bidirectionally
+  adminIds?: string; // comma-separated owner/admin QQ IDs; recognized as trusted admins
 }
 
 const PROMPT_INJECTION_RULES: Array<{ label: string; pattern: RegExp }> = [
@@ -241,7 +242,7 @@ export function detectPromptInjectionSignals(text: string): string[] {
  */
 export class OneBotQqClient extends EventEmitter {
   private ws: WebSocket | null = null;
-  private config: OneBotConfig = { enabled: false, wsUrl: 'ws://127.0.0.1:3001', accessToken: '', allowedTargets: '', allowPrivate: true };
+  private config: OneBotConfig = { enabled: false, wsUrl: 'ws://127.0.0.1:3001', accessToken: '', allowedTargets: '', allowPrivate: true, adminIds: '' };
   private recent: QqMessageItem[] = [];
   private channelBuffers = new Map<string, QqMessageItem[]>();
   private groupNames = new Map<string, string>();
@@ -342,7 +343,8 @@ export class OneBotQqClient extends EventEmitter {
     );
     const lines = list.map((m) => {
       const t = new Date(m.timeMs).toLocaleTimeString('zh-CN');
-      const who = m.fromSelf ? '我(大肥鱼)' : `${m.senderName}(${m.userId})`;
+      const adminTag = !m.fromSelf && this.isAdmin(m.userId) ? '[主人/管理员]' : '';
+      const who = m.fromSelf ? '我(大肥鱼)' : `${m.senderName}(${m.userId})${adminTag}`;
       return `[${t}] ${who}: ${m.text}`;
     });
     return `=== 仅限当前频道 ${channelLabel} 的最近消息（共 ${lines.length} 条，与其他群完全隔离）===\n${lines.join('\n')}`;
@@ -400,9 +402,22 @@ export class OneBotQqClient extends EventEmitter {
     return true;
   }
 
+  getAdminIds(): string[] {
+    const raw = (this.config.adminIds ?? '').trim();
+    if (!raw) return [];
+    return [...new Set(raw.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean))];
+  }
+
+  isAdmin(userId?: string): boolean {
+    if (!userId) return false;
+    return this.getAdminIds().includes(String(userId).trim());
+  }
+
   isChannelAllowed(targetType: 'group' | 'private', targetId: string): boolean {
-    if (targetType === 'private' && this.config.allowPrivate === false) {
-      return false;
+    if (targetType === 'private') {
+      // Verified admins can still DM even when general private chat is closed
+      if (this.isAdmin(targetId)) return true;
+      if (this.config.allowPrivate === false) return false;
     }
     const raw = this.config.allowedTargets.trim();
     if (!raw) return true; // Empty = unrestricted!
@@ -411,8 +426,11 @@ export class OneBotQqClient extends EventEmitter {
   }
 
   private assertChannelAllowed(targetType: 'group' | 'private', targetId: string): void {
+    if (targetType === 'private' && this.isAdmin(targetId)) {
+      return;
+    }
     if (targetType === 'private' && this.config.allowPrivate === false) {
-      throw new Error('用户已关闭 QQ 私聊收发权限（可在「世界 → QQ 连接」中调整）');
+      throw new Error('用户已关闭非管理员 QQ 私聊收发权限（可在「世界 → QQ 连接」中调整）');
     }
     if (!this.isChannelAllowed(targetType, targetId)) {
       throw new Error(`目标 ${targetId} 不在用户设置的 QQ 收发白名单内`);
@@ -619,7 +637,8 @@ export class OneBotQqClient extends EventEmitter {
             );
             const lines = list.map((m) => {
               const t = new Date(m.timeMs).toLocaleTimeString('zh-CN');
-              const who = m.fromSelf ? '我(大肥鱼)' : `${m.senderName}(${m.userId})`;
+              const adminTag = !m.fromSelf && this.isAdmin(m.userId) ? '[主人/管理员]' : '';
+              const who = m.fromSelf ? '我(大肥鱼)' : `${m.senderName}(${m.userId})${adminTag}`;
               return `[${t}] ${who}: ${m.text}`;
             });
             return `=== ${channelLabel} 最近消息（已隔离，共 ${lines.length} 条）===\n${lines.join('\n')}`;
@@ -644,7 +663,8 @@ export class OneBotQqClient extends EventEmitter {
             );
             const lines = items.map((m) => {
               const t = new Date(m.timeMs).toLocaleTimeString('zh-CN');
-              const who = m.fromSelf ? '我(大肥鱼)' : `${m.senderName}(${m.userId})`;
+              const adminTag = !m.fromSelf && this.isAdmin(m.userId) ? '[主人/管理员]' : '';
+              const who = m.fromSelf ? '我(大肥鱼)' : `${m.senderName}(${m.userId})${adminTag}`;
               return `  [${t}] ${who}: ${m.text}`;
             });
             sections.push(`=== ${channelLabel} ===\n${lines.join('\n')}`);
@@ -706,6 +726,7 @@ export class OneBotQqClient extends EventEmitter {
           const { channelLabel } = this.formatChannelLabel('group', String(groupId));
           const lines = msgs.map((m: any) => {
             const isSelf = Boolean(this.selfId && String(m.user_id) === this.selfId);
+            const adminTag = !isSelf && this.isAdmin(String(m.user_id)) ? '[主人/管理员]' : '';
             const name = isSelf ? '我(大肥鱼)' : m.sender?.card || m.sender?.nickname || m.user_id;
             const txt =
               typeof m.raw_message === 'string' && m.raw_message
@@ -713,7 +734,7 @@ export class OneBotQqClient extends EventEmitter {
                 : Array.isArray(m.message)
                   ? m.message.map((s: any) => (s.type === 'text' ? s.data?.text ?? '' : `[${s.type}]`)).join('')
                   : '';
-            return `${name}(${m.user_id}): ${txt}`;
+            return `${name}(${m.user_id})${adminTag}: ${txt}`;
           });
           return `=== ${channelLabel} 历史聊天记录（共 ${lines.length} 条）===\n${lines.join('\n')}`;
         },
