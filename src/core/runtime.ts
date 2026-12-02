@@ -345,7 +345,7 @@ export class EidolonRuntime extends EventEmitter {
     }
 
     const availableTools = this.organs?.listTools() ?? [];
-    const workingObservations: Array<{ record: ToolCallRecord; fullOutput: string }> = [];
+    const workingObservations: Array<{ record: ToolCallRecord; fullOutput: string; imageDataUrl?: string }> = [];
     const interjectedUserMessages: Array<{ text: string; wallClockMs: number }> = [];
     const toolTrace: ToolCallRecord[] = [];
     let totalTokensIn = 0;
@@ -467,9 +467,10 @@ export class EidolonRuntime extends EventEmitter {
           resultPreview: exec.output.slice(0, 320),
           ok: exec.ok,
           durationMs: exec.durationMs,
+          imagePath: exec.imagePath,
         };
         toolTrace.push(rec);
-        workingObservations.push({ record: rec, fullOutput: exec.output });
+        workingObservations.push({ record: rec, fullOutput: exec.output, imageDataUrl: exec.imageDataUrl });
         this.emit('tool_activity', { step, tool: req.tool, status: 'done', record: rec });
         // If user interjected mid-batch, stop remaining queued tools in this batch so she can immediately read the user's message!
         if (this.pendingInterjections.length > 0) {

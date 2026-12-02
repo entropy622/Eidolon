@@ -656,16 +656,43 @@ export class MultiProviderLlm implements LlmAdapter {
     }
 
     const model = buildLanguageModel(spec);
-    const callOptions: Parameters<typeof generateText>[0] = {
+    const baseOptions: Record<string, unknown> = {
       model,
       system: bundle.system,
-      prompt: bundle.user,
       temperature: spec.temperature,
     };
     if (spec.maxTokens && spec.maxTokens > 0) {
-      callOptions.maxOutputTokens = spec.maxTokens;
+      baseOptions.maxOutputTokens = spec.maxTokens;
     }
-    const result = await generateText(callOptions);
+
+    let result: Awaited<ReturnType<typeof generateText>>;
+    if (bundle.images && bundle.images.length > 0) {
+      try {
+        result = await generateText({
+          ...(baseOptions as any),
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: bundle.user },
+                ...bundle.images.map((img) => ({ type: 'image' as const, image: img.dataUrl })),
+              ],
+            },
+          ],
+        });
+      } catch {
+        // Fallback gracefully if the active model/gateway is text-only and rejects image parts
+        result = await generateText({
+          ...(baseOptions as any),
+          prompt: bundle.user,
+        });
+      }
+    } else {
+      result = await generateText({
+        ...(baseOptions as any),
+        prompt: bundle.user,
+      });
+    }
 
     const rawText = result.text ?? '';
     let decision = parseCognitiveDecision(rawText, event);

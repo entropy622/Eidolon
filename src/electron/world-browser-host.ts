@@ -1,5 +1,12 @@
 import { BrowserWindow, session } from 'electron';
-import { SEMANTIC_SNAPSHOT_SCRIPT, type BrowserSnapshot, type WorldBrowserDriver } from '../organs/world-browser.ts';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  SEMANTIC_SNAPSHOT_SCRIPT,
+  type BrowserScreenshotResult,
+  type BrowserSnapshot,
+  type WorldBrowserDriver,
+} from '../organs/world-browser.ts';
 
 const PARTITION = 'persist:eidolon-world';
 
@@ -92,17 +99,43 @@ export class ElectronWorldBrowser implements WorldBrowserDriver {
     await win.loadURL(url);
     await new Promise((r) => setTimeout(r, 600));
     this.onStateChange?.();
-    return this.snapshot(6000);
+    return this.snapshot(12_000);
   }
 
-  async snapshot(maxChars = 6000): Promise<BrowserSnapshot> {
+  async snapshot(maxChars = 12_000): Promise<BrowserSnapshot> {
     const win = this.ensureWindow(false);
     const url = win.webContents.getURL();
     if (!url || url === 'about:blank') {
       return { url: 'about:blank', title: '空白页', text: '尚未打开任何网页。', elements: [] };
     }
-    const res = await win.webContents.executeJavaScript(`(${SEMANTIC_SNAPSHOT_SCRIPT})(${Number(maxChars) || 6000})`);
+    const res = await win.webContents.executeJavaScript(`(${SEMANTIC_SNAPSHOT_SCRIPT})(${Number(maxChars) || 12_000})`);
     return res as BrowserSnapshot;
+  }
+
+  async screenshot(saveAlbumDir?: string): Promise<BrowserScreenshotResult> {
+    const win = this.ensureWindow(false);
+    const url = win.webContents.getURL();
+    const title = win.webContents.getTitle() || '网页截图';
+    if (!url || url === 'about:blank') {
+      throw new Error('当前浏览器还没打开任何网页，请先用 browser_open 或 browser_search 打开页面再截图。');
+    }
+    const img = await win.webContents.capturePage();
+    const size = img.getSize();
+    const resized = size.width > 1080 ? img.resize({ width: 1080, quality: 'good' }) : img;
+    const jpeg = resized.toJPEG(84);
+    const filename = `shot-${Date.now()}.jpg`;
+    let imagePath = '';
+    if (saveAlbumDir) {
+      mkdirSync(saveAlbumDir, { recursive: true });
+      writeFileSync(join(saveAlbumDir, filename), jpeg);
+      imagePath = filename;
+    }
+    return {
+      url,
+      title,
+      imagePath,
+      imageDataUrl: `data:image/jpeg;base64,${jpeg.toString('base64')}`,
+    };
   }
 
   async click(refOrSelector: string): Promise<string> {

@@ -2,8 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import { PROVIDER_LIST, PROVIDER_PRESETS } from '../../core/providers.ts';
 import type {
   AvatarCatalog,
+  BookmarkItem,
   BranchInfo,
   ChatMessage,
+  DiaryEntry,
   EidolonSettings,
   ExperimentMode,
   GoalItem,
@@ -11,6 +13,7 @@ import type {
   ProviderId,
   RuntimeSnapshot,
   TransitionRecord,
+  WishItem,
 } from '../../core/types.ts';
 
 declare const window: {
@@ -37,6 +40,9 @@ interface AppState {
   transitions: TransitionRecord[];
   memories: MemoryItem[];
   goals: GoalItem[];
+  diaryEntries?: DiaryEntry[];
+  wishes?: WishItem[];
+  bookmarks?: BookmarkItem[];
   world: WorldState;
   envKeys?: Record<string, boolean>;
   envFilePath?: string;
@@ -49,7 +55,7 @@ interface AppState {
   modelFile: string;
 }
 
-type TabId = 'chat' | 'world' | 'memory' | 'settings' | 'avatar' | 'lab';
+type TabId = 'chat' | 'diary' | 'world' | 'memory' | 'settings' | 'avatar' | 'lab';
 
 const MODE_LABELS: Record<ExperimentMode, string> = {
   reactive: '仅被动回复',
@@ -99,6 +105,10 @@ export function App() {
   const [expRunning, setExpRunning] = useState(false);
   const [benchmarkResult, setBenchmarkResult] = useState<any>(null);
   const [identityResult, setIdentityResult] = useState<any>(null);
+
+  // Diary & Wishlist state
+  const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
+  const [wishFulfillNotes, setWishFulfillNotes] = useState<Record<string, string>>({});
 
   // Memory / Goal state
   const [memDraft, setMemDraft] = useState('');
@@ -255,7 +265,8 @@ export function App() {
           {(
             [
               ['chat', '聊天'],
-              ['world', '世界与QQ'],
+              ['diary', '日记'],
+              ['world', '世界'],
               ['memory', '记忆'],
               ['settings', '设置'],
               ['avatar', '形象'],
@@ -264,6 +275,11 @@ export function App() {
           ).map(([id, label]) => (
             <button key={id} type="button" aria-current={tab === id ? 'page' : undefined} onClick={() => setTab(id)}>
               {label}
+              {id === 'diary' && (appState.wishes?.filter((w) => w.status === 'open').length || 0) > 0 && (
+                <span style={{ marginLeft: 4, fontSize: 11, color: '#4f46e5', fontWeight: 700 }}>
+                  ·{appState.wishes!.filter((w) => w.status === 'open').length}
+                </span>
+              )}
             </button>
           ))}
         </nav>
@@ -411,7 +427,259 @@ export function App() {
           </div>
         )}
 
-        {/* ================= TAB 2: WORLD & QQ ================= */}
+        {/* ================= TAB 2: DIARY, WISHLIST & BOOKMARKS ================= */}
+        {tab === 'diary' && (
+          <div className="scroll-pane">
+            <div className="container">
+              {/* Wishlist Mailbox */}
+              <div className="card">
+                <div className="row">
+                  <div>
+                    <h2>她的小愿望信箱 ✨</h2>
+                    <p className="meta">
+                      当她在探索时觉得缺某个小工具、或有什么让你想一起改进的地方，她会往这里投一张小卡片；帮你实现后点「已实现」，她下次翻看时会看到你的留言。
+                    </p>
+                  </div>
+                  <span className="badge speak">
+                    {(appState.wishes || []).filter((w) => w.status === 'open').length} 个许愿中
+                  </span>
+                </div>
+
+                {!(appState.wishes || []).length ? (
+                  <p className="meta" style={{ marginTop: 12 }}>
+                    信箱目前空空的～以后她发现什么不自在的地方，会自己投卡片进来。
+                  </p>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 12 }}>
+                    {(appState.wishes || []).map((w) => (
+                      <div
+                        key={w.id}
+                        className="stat-box"
+                        style={{
+                          background: w.status === 'fulfilled' ? '#ecfdf5' : w.status === 'archived' ? '#f8fafc' : '#eef2ff',
+                        }}
+                      >
+                        <div className="row">
+                          <div>
+                            <b>{w.title}</b>{' '}
+                            <span className={`badge ${w.status === 'fulfilled' ? 'causal' : w.status === 'open' ? 'speak' : 'silent'}`}>
+                              {w.status === 'fulfilled' ? '✨ 已实现' : w.status === 'archived' ? '已收起' : '🌱 许愿中'}
+                            </span>
+                          </div>
+                          <span className="meta">{new Date(w.createdAtMs).toLocaleDateString('zh-CN')}</span>
+                        </div>
+                        {w.reason && <p className="meta" style={{ marginTop: 6 }}>{w.reason}</p>}
+                        {w.fulfilledNote && (
+                          <p style={{ margin: '6px 0 0', fontSize: 13, color: '#065f46' }}>
+                            你的实现留言：{w.fulfilledNote}
+                          </p>
+                        )}
+                        {w.status === 'open' && (
+                          <div className="row" style={{ marginTop: 10 }}>
+                            <input
+                              style={{ flex: 1, minWidth: 160, background: '#fff', border: 0, borderRadius: 12, padding: '8px 12px', font: '12px inherit' }}
+                              placeholder="留一句给她的实现留言（可选）…"
+                              value={wishFulfillNotes[w.id] || ''}
+                              onChange={(e) => setWishFulfillNotes({ ...wishFulfillNotes, [w.id]: e.target.value })}
+                            />
+                            <div className="actions">
+                              <button
+                                type="button"
+                                className="btn primary"
+                                onClick={() =>
+                                  void run(async () => {
+                                    await window.eidolon.invoke('wish_update', {
+                                      wishId: w.id,
+                                      status: 'fulfilled',
+                                      fulfilledNote: wishFulfillNotes[w.id] || '已经帮你做好啦！',
+                                    });
+                                    setWishFulfillNotes({ ...wishFulfillNotes, [w.id]: '' });
+                                  }, '已标记愿望实现 ✨')
+                                }
+                              >
+                                帮她实现了 ✨
+                              </button>
+                              <button
+                                type="button"
+                                className="btn ghost"
+                                onClick={() => void run(() => window.eidolon.invoke('wish_update', { wishId: w.id, status: 'archived' }))}
+                              >
+                                收起
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Illustrated Diary Book */}
+              <div className="card">
+                <div className="row">
+                  <div>
+                    <h2>她的成长日记本 📖</h2>
+                    <p className="meta">
+                      她逛网页拍下的星空/截图、胡思乱想和心情都会记在这里。你可以在任意一篇下面贴「便利贴留言」，她下次翻日记就能看到！
+                    </p>
+                  </div>
+                  <span className="meta">共 {(appState.diaryEntries || []).length} 篇</span>
+                </div>
+
+                {!(appState.diaryEntries || []).length ? (
+                  <p className="meta" style={{ marginTop: 12 }}>
+                    日记本还是全新的空白页～你可以让她去逛逛网页、拍张截图写第一篇图文日记！
+                  </p>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 14 }}>
+                    {(appState.diaryEntries || []).map((d) => (
+                      <div key={d.id} className="stat-box" style={{ background: '#fff', border: '1px solid #e2e8f0', padding: 16 }}>
+                        <div className="row">
+                          <div className="actions">
+                            <b style={{ fontSize: 15 }}>{d.title}</b>
+                            <span className="badge speak">{d.mood}</span>
+                          </div>
+                          <div className="actions">
+                            <span className="meta">{new Date(d.createdAtMs).toLocaleString('zh-CN')}</span>
+                            <button
+                              type="button"
+                              className="btn ghost"
+                              style={{ minHeight: 26, padding: '2px 8px', fontSize: 12 }}
+                              onClick={() => void run(() => window.eidolon.invoke('diary_delete', { diaryId: d.id }), '已删除该篇日记')}
+                            >
+                              删除
+                            </button>
+                          </div>
+                        </div>
+
+                        {d.imagePath && (
+                          <div style={{ marginTop: 10 }}>
+                            <img
+                              src={`/album/${encodeURIComponent(d.imagePath)}`}
+                              alt={d.title}
+                              style={{
+                                width: '100%',
+                                maxHeight: 360,
+                                objectFit: 'cover',
+                                borderRadius: 14,
+                                border: '1px solid #e2e8f0',
+                              }}
+                            />
+                          </div>
+                        )}
+
+                        <p style={{ margin: '10px 0 0', fontSize: 14, lineHeight: 1.75, whiteSpace: 'pre-wrap' }}>{d.content}</p>
+
+                        {d.sourceUrl && (
+                          <p className="meta" style={{ marginTop: 8 }}>
+                            相关网页：
+                            <button
+                              type="button"
+                              className="btn ghost"
+                              style={{ minHeight: 24, padding: '2px 8px', fontSize: 12, marginLeft: 4 }}
+                              onClick={() => void run(() => window.eidolon.invoke('open_world_browser', { url: d.sourceUrl }))}
+                            >
+                              {d.sourceUrl.slice(0, 64)}
+                            </button>
+                          </p>
+                        )}
+
+                        {/* Sticky notes from User */}
+                        {d.userNotes.length > 0 && (
+                          <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                            {d.userNotes.map((n) => (
+                              <div
+                                key={n.id}
+                                style={{
+                                  background: '#fef9c3',
+                                  borderRadius: 10,
+                                  padding: '8px 12px',
+                                  fontSize: 13,
+                                  color: '#713f12',
+                                }}
+                              >
+                                <b>你的便利贴：</b>
+                                {n.text}{' '}
+                                <span style={{ fontSize: 11, opacity: 0.7, marginLeft: 6 }}>
+                                  {new Date(n.createdAtMs).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="row" style={{ marginTop: 10 }}>
+                          <input
+                            style={{ flex: 1, background: '#f1f5f9', border: 0, borderRadius: 12, padding: '8px 12px', font: '12px inherit' }}
+                            placeholder="在这篇日记下贴一张便利贴留言给她…"
+                            value={noteDrafts[d.id] || ''}
+                            onChange={(e) => setNoteDrafts({ ...noteDrafts, [d.id]: e.target.value })}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && (noteDrafts[d.id] || '').trim()) {
+                                const text = (noteDrafts[d.id] || '').trim();
+                                setNoteDrafts({ ...noteDrafts, [d.id]: '' });
+                                void run(() => window.eidolon.invoke('diary_add_note', { diaryId: d.id, text }), '便利贴已贴好，她下次翻日记就能看到！');
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn ghost"
+                            disabled={!(noteDrafts[d.id] || '').trim()}
+                            onClick={() => {
+                              const text = (noteDrafts[d.id] || '').trim();
+                              if (!text) return;
+                              setNoteDrafts({ ...noteDrafts, [d.id]: '' });
+                              void run(() => window.eidolon.invoke('diary_add_note', { diaryId: d.id, text }), '便利贴已贴好，她下次翻日记就能看到！');
+                            }}
+                          >
+                            贴便利贴
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Her Bookmarks */}
+              <div className="card">
+                <h2>她的收藏夹书签 🔖（{(appState.bookmarks || []).length}）</h2>
+                {!(appState.bookmarks || []).length ? (
+                  <p className="meta">她逛到喜欢的网站（比如 NASA 每日星空、B 站专栏）时可以自己收进这里。</p>
+                ) : (
+                  <div className="actions" style={{ marginTop: 10 }}>
+                    {(appState.bookmarks || []).map((b) => (
+                      <div key={b.id} className="stat-box" style={{ padding: '8px 12px', display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <button
+                          type="button"
+                          className="btn ghost"
+                          style={{ minHeight: 28, padding: '2px 8px' }}
+                          onClick={() => void run(() => window.eidolon.invoke('open_world_browser', { url: b.url }))}
+                        >
+                          {b.title}
+                        </button>
+                        {b.note && <span className="meta">{b.note}</span>}
+                        <button
+                          type="button"
+                          className="btn ghost"
+                          style={{ minHeight: 24, padding: '0 6px', fontSize: 12 }}
+                          title="删除书签"
+                          onClick={() => void run(() => window.eidolon.invoke('bookmark_delete', { bookmarkId: b.id }))}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ================= TAB 3: WORLD & QQ ================= */}
         {tab === 'world' && settingsDraft && (
           <div className="scroll-pane">
             <div className="container">

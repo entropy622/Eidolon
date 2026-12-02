@@ -278,3 +278,43 @@ export interface RuntimeSnapshot {
   branches: BranchInfo[];
   settings: EidolonSettings;
 }
+
+export interface DiaryUserNote {
+  id: string;
+  text: string;
+  createdAtMs: number;
+}
+
+export interface DiaryEntry {
+  id: string;
+  branchId: string;
+  tickSeq: number;
+  title: string;
+  content: string;
+  mood: string;
+  imagePath: string;
+  sourceUrl: string;
+  userNotes: DiaryUserNote[];
+  createdAtMs: number;
+}
+
+export interface WishItem {
+  id: string;
+  branchId: string;
+  tickSeq: number;
+  title: string;
+  reason: string;
+  status: 'open' | 'fulfilled' | 'archived';
+  fulfilledNote: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface BookmarkItem {
+  id: string;
+  branchId: string;
+  title: string;
+  url: string;
+  note: string;
+  createdAtMs: number;
+}

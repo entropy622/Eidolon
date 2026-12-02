@@ -11,6 +11,7 @@ export interface CognitivePromptBundle {
   system: string;
   user: string;
   projectionHashInput: string;
+  images?: Array<{ label: string; dataUrl: string }>;
 }
 
 function formatDuration(ms: number | null): string {
@@ -29,7 +30,7 @@ export function buildCognitivePrompt(params: {
   metabolic: MetabolicSnapshot;
   avatarCatalog?: AvatarCatalog | null;
   tools?: ToolDefinition[];
-  workingObservations?: Array<{ record: ToolCallRecord; fullOutput: string }>;
+  workingObservations?: Array<{ record: ToolCallRecord; fullOutput: string; imageDataUrl?: string }>;
   interjectedUserMessages?: Array<{ text: string; wallClockMs: number }>;
 }): CognitivePromptBundle {
   const {
@@ -167,10 +168,16 @@ export function buildCognitivePrompt(params: {
     }));
   }
 
+  const images = workingObservations
+    .filter((w) => Boolean(w.imageDataUrl))
+    .slice(-3)
+    .map((w) => ({ label: `step#${w.record.step} ${w.record.tool}`, dataUrl: w.imageDataUrl! }));
+
   const user = JSON.stringify(payloadObj, null, 2);
   return {
     system,
     user,
     projectionHashInput: JSON.stringify(projection),
+    images: images.length ? images : undefined,
   };
 }

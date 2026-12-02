@@ -1,4 +1,4 @@
-export type OrganKind = 'sandbox' | 'browser' | 'qq';
+export type OrganKind = 'sandbox' | 'browser' | 'qq' | 'home';
 
 export interface ToolCallRequest {
   tool: string;
@@ -13,20 +13,33 @@ export interface ToolCallRecord {
   resultPreview: string;
   ok: boolean;
   durationMs: number;
+  imagePath?: string;
 }
+
+export type ToolExecuteReturn = string | { text: string; imageDataUrl?: string; imagePath?: string };
 
 export interface ToolDefinition {
   name: string;
   organ: OrganKind;
   description: string;
   parameters: Record<string, string>;
-  execute(args: Record<string, unknown>): Promise<string>;
+  execute(args: Record<string, unknown>): Promise<ToolExecuteReturn>;
 }
 
 export interface OrganRegistry {
   listTools(): ToolDefinition[];
   getTool(name: string): ToolDefinition | undefined;
-  execute(name: string, args?: Record<string, unknown>): Promise<{ ok: boolean; organ: OrganKind | 'unknown'; output: string; durationMs: number }>;
+  execute(
+    name: string,
+    args?: Record<string, unknown>,
+  ): Promise<{
+    ok: boolean;
+    organ: OrganKind | 'unknown';
+    output: string;
+    durationMs: number;
+    imageDataUrl?: string;
+    imagePath?: string;
+  }>;
 }
 
 export class DefaultOrganRegistry implements OrganRegistry {
@@ -57,7 +70,14 @@ export class DefaultOrganRegistry implements OrganRegistry {
   async execute(
     name: string,
     args: Record<string, unknown> = {},
-  ): Promise<{ ok: boolean; organ: OrganKind | 'unknown'; output: string; durationMs: number }> {
+  ): Promise<{
+    ok: boolean;
+    organ: OrganKind | 'unknown';
+    output: string;
+    durationMs: number;
+    imageDataUrl?: string;
+    imagePath?: string;
+  }> {
     const start = Date.now();
     const def = this.tools.get(name);
     if (!def) {
@@ -69,12 +89,15 @@ export class DefaultOrganRegistry implements OrganRegistry {
       };
     }
     try {
-      const output = await def.execute(args ?? {});
+      const raw = await def.execute(args ?? {});
+      const text = typeof raw === 'string' ? raw : raw.text;
       return {
         ok: true,
         organ: def.organ,
-        output: output.length > 120_000 ? output.slice(0, 120_000) + '\n...(已截断，超出 12 万字保护阈值)' : output,
+        output: text.length > 120_000 ? text.slice(0, 120_000) + '\n...(已截断，超出 12 万字保护阈值)' : text,
         durationMs: Date.now() - start,
+        imageDataUrl: typeof raw === 'string' ? undefined : raw.imageDataUrl,
+        imagePath: typeof raw === 'string' ? undefined : raw.imagePath,
       };
     } catch (err) {
       return {

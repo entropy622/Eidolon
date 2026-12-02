@@ -24,6 +24,7 @@ import type { AvatarCatalog, Cue, EidolonSettings, ModelSpec } from '../core/typ
 import { DefaultOrganRegistry } from '../organs/types.ts';
 import { createSandboxTools, ensureSandboxRoom } from '../organs/sandbox.ts';
 import { createWorldBrowserTools } from '../organs/world-browser.ts';
+import { createHomeTools } from '../organs/home.ts';
 import { OneBotQqClient } from '../organs/qq-onebot.ts';
 import { OfficialQqBotClient } from '../organs/qq-official.ts';
 import { OfficialQqQrBindManager } from '../organs/qq-official-qr.ts';
@@ -71,17 +72,32 @@ function resolveSandboxRoot(): string {
   return ensureSandboxRoom(custom || join(dataDir, 'sandbox'));
 }
 
+function resolveAlbumDir(): string {
+  const dir = join(resolveSandboxRoot(), 'album');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 function syncOrgans() {
   const s = ledger.getSettings();
   organs.unregisterOrgan('sandbox');
   organs.unregisterOrgan('browser');
   organs.unregisterOrgan('qq');
+  organs.unregisterOrgan('home');
+
+  organs.registerAll(
+    createHomeTools({
+      ledger,
+      getBranchId: () => runtime.getBranchId(),
+      onChanged: () => publishState(),
+    }),
+  );
 
   if (s.sandboxEnabled) {
     organs.registerAll(createSandboxTools(resolveSandboxRoot));
   }
   if (s.worldBrowserEnabled && worldBrowser) {
-    organs.registerAll(createWorldBrowserTools(worldBrowser));
+    organs.registerAll(createWorldBrowserTools(worldBrowser, { resolveAlbumDir }));
   }
   if (s.qqEnabled && s.qqMode === 'official') {
     qqClient.configure({ enabled: false, wsUrl: s.qqWsUrl, accessToken: s.qqAccessToken, allowedTargets: s.qqAllowedTargets });
@@ -169,6 +185,9 @@ function buildAppState() {
     transitions: ledger.listTransitions(branchId, 120),
     memories: ledger.listMemories(branchId),
     goals: ledger.listGoals(branchId),
+    diaryEntries: ledger.listDiaryEntries(branchId, 60),
+    wishes: ledger.listWishes(branchId),
+    bookmarks: ledger.listBookmarks(branchId),
     avatarRegistry: readAvatarRegistry(root).avatars,
     envKeys: listDetectedEnvKeys(),
     envFilePath: envFilePathOf(dataDir),
@@ -705,6 +724,31 @@ ipcMain.handle('eidolon:invoke', async (event, command: string, args: any = {}) 
     publishState();
     return buildAppState();
   }
+  if (command === 'diary_add_note') {
+    const branchId = runtime.getBranchId();
+    ledger.addDiaryUserNote(branchId, String(args.diaryId || ''), String(args.text || ''));
+    publishState();
+    return buildAppState();
+  }
+  if (command === 'diary_delete') {
+    const branchId = runtime.getBranchId();
+    ledger.deleteDiaryEntry(branchId, String(args.diaryId || ''));
+    publishState();
+    return buildAppState();
+  }
+  if (command === 'wish_update') {
+    const branchId = runtime.getBranchId();
+    const status = args.status === 'fulfilled' || args.status === 'archived' ? args.status : 'open';
+    ledger.updateWishStatus(branchId, String(args.wishId || ''), status, String(args.fulfilledNote || ''));
+    publishState();
+    return buildAppState();
+  }
+  if (command === 'bookmark_delete') {
+    const branchId = runtime.getBranchId();
+    ledger.deleteBookmark(branchId, String(args.bookmarkId || ''));
+    publishState();
+    return buildAppState();
+  }
   if (command === 'avatar_cue') {
     applyCue(args.cue, 'debug');
     return;
@@ -750,6 +794,8 @@ function staticResponse(file: string) {
     css: 'text/css; charset=utf-8',
     json: 'application/json; charset=utf-8',
     png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
     ico: 'image/x-icon',
     svg: 'image/svg+xml',
     webp: 'image/webp',
@@ -770,6 +816,10 @@ async function handleProtocol(request: Request) {
       if (path === '/styles.css') return staticResponse(join(built, 'app/styles.css'));
       if (path === '/portrait.png') {
         return staticResponse(existsSync(iconPath()) ? iconPath() : join(root, 'assets/icon.png'));
+      }
+      if (path.startsWith('/album/')) {
+        const fileName = path.slice('/album/'.length);
+        return staticResponse(confinedFile(resolveAlbumDir(), fileName));
       }
     }
     if (url.hostname === 'pet') {

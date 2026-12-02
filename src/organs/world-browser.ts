@@ -7,6 +7,13 @@ export interface BrowserSnapshot {
   elements: Array<{ ref: string; tag: string; role: string; text: string; href?: string }>;
 }
 
+export interface BrowserScreenshotResult {
+  url: string;
+  title: string;
+  imagePath: string;
+  imageDataUrl: string;
+}
+
 export interface WorldBrowserDriver {
   open(url: string, showWindow?: boolean): Promise<BrowserSnapshot>;
   snapshot(maxChars?: number): Promise<BrowserSnapshot>;
@@ -14,6 +21,7 @@ export interface WorldBrowserDriver {
   type(refOrSelector: string, text: string, submit?: boolean): Promise<string>;
   scroll(direction: 'down' | 'up' | 'top' | 'bottom', pixels?: number): Promise<string>;
   back(): Promise<BrowserSnapshot>;
+  screenshot?(saveAlbumDir?: string): Promise<BrowserScreenshotResult>;
   getState(): { open: boolean; visible: boolean; url: string; title: string };
 }
 
@@ -79,13 +87,25 @@ export function formatSnapshotForModel(snap: BrowserSnapshot): string {
   ].join('\n');
 }
 
-export function createWorldBrowserTools(driver: WorldBrowserDriver): ToolDefinition[] {
-  return [
+const SEARCH_ENGINES: Record<string, (q: string) => string> = {
+  bing: (q) => `https://www.bing.com/search?q=${encodeURIComponent(q)}`,
+  baidu: (q) => `https://www.baidu.com/s?wd=${encodeURIComponent(q)}`,
+  bilibili: (q) => `https://search.bilibili.com/all?keyword=${encodeURIComponent(q)}`,
+  github: (q) => `https://github.com/search?q=${encodeURIComponent(q)}`,
+  arxiv: (q) => `https://arxiv.org/search/?query=${encodeURIComponent(q)}&searchtype=all`,
+  zhihu: (q) => `https://www.zhihu.com/search?type=content&q=${encodeURIComponent(q)}`,
+};
+
+export function createWorldBrowserTools(
+  driver: WorldBrowserDriver,
+  options?: { resolveAlbumDir?: () => string },
+): ToolDefinition[] {
+  const tools: ToolDefinition[] = [
     {
       name: 'browser_open',
       organ: 'browser',
       description: '在持久化内置世界浏览器中打开网页（自动保留用户已登录的社交媒体/网站 Cookie），并返回页面语义快照',
-      parameters: { url: '必填，完整 URL（如 https://www.bilibili.com 或 https://github.com）' },
+      parameters: { url: '必填，完整 URL（如 https://www.bilibili.com 或 https://apod.nasa.gov/apod/astropix.html）' },
       async execute(args) {
         const url = String(args.url ?? '').trim();
         if (!/^https?:\/\//i.test(url)) throw new Error('url 必须以 http:// 或 https:// 开头');
@@ -94,10 +114,27 @@ export function createWorldBrowserTools(driver: WorldBrowserDriver): ToolDefinit
       },
     },
     {
+      name: 'browser_search',
+      organ: 'browser',
+      description: '一步直达搜索：直接用指定搜索引擎搜索关键词并返回结果页快照，无需手动找搜索框！',
+      parameters: {
+        query: '必填，想搜索的关键词',
+        engine: '可选："bing"（默认）| "bilibili" | "github" | "arxiv" | "zhihu" | "baidu"',
+      },
+      async execute(args) {
+        const query = String(args.query ?? '').trim();
+        if (!query) throw new Error('query 不能为空');
+        const engineKey = String(args.engine ?? 'bing').trim().toLowerCase();
+        const builder = SEARCH_ENGINES[engineKey] ?? SEARCH_ENGINES.bing;
+        const snap = await driver.open(builder(query), false);
+        return formatSnapshotForModel(snap);
+      },
+    },
+    {
       name: 'browser_snapshot',
       organ: 'browser',
       description: '读取内置世界浏览器当前页面的正文内容与可点击元素 ref 列表',
-      parameters: { maxChars: '可选，最大正文字符数，默认 6000' },
+      parameters: { maxChars: '可选，最大正文字符数，默认 16000' },
       async execute(args) {
         const maxChars = typeof args.maxChars === 'number' ? Math.max(500, Math.min(120_000, args.maxChars)) : 16_000;
         const snap = await driver.snapshot(maxChars);
@@ -113,7 +150,7 @@ export function createWorldBrowserTools(driver: WorldBrowserDriver): ToolDefinit
         const ref = String(args.ref ?? '').trim();
         if (!ref) throw new Error('ref 不能为空');
         const res = await driver.click(ref);
-        const snap = await driver.snapshot(4500);
+        const snap = await driver.snapshot(12_000);
         return `${res}\n\n${formatSnapshotForModel(snap)}`;
       },
     },
@@ -146,7 +183,7 @@ export function createWorldBrowserTools(driver: WorldBrowserDriver): ToolDefinit
         const validDir = dir === 'up' || dir === 'top' || dir === 'bottom' ? dir : 'down';
         const px = typeof args.pixels === 'number' ? args.pixels : 800;
         const res = await driver.scroll(validDir, px);
-        const snap = await driver.snapshot(5000);
+        const snap = await driver.snapshot(12_000);
         return `${res}\n\n${formatSnapshotForModel(snap)}`;
       },
     },
@@ -161,4 +198,23 @@ export function createWorldBrowserTools(driver: WorldBrowserDriver): ToolDefinit
       },
     },
   ];
+
+  if (driver.screenshot) {
+    tools.push({
+      name: 'browser_screenshot',
+      organ: 'browser',
+      description: '拍下内置世界浏览器当前画面的高清截图（如星空照片、视频封面、插画），保存到你的相册并直接传给你看；返回的 imagePath 可以贴进 diary_write 当日记配图！',
+      parameters: {},
+      async execute() {
+        const shot = await driver.screenshot!(options?.resolveAlbumDir?.());
+        return {
+          text: `已拍下页面截图！\n标题: ${shot.title}\n网址: ${shot.url}\n相册路径 (可用于 diary_write 的 image_path): ${shot.imagePath}`,
+          imageDataUrl: shot.imageDataUrl,
+          imagePath: shot.imagePath,
+        };
+      },
+    });
+  }
+
+  return tools;
 }

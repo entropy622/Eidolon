@@ -3,10 +3,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type {
+  BookmarkItem,
   BranchInfo,
   ChainVerification,
   ChatMessage,
   CognitiveDecision,
+  DiaryEntry,
+  DiaryUserNote,
   EidolonEvent,
   EidolonSettings,
   GoalItem,
@@ -17,6 +20,7 @@ import type {
   SelfModel,
   TransitionOrigin,
   TransitionRecord,
+  WishItem,
 } from './types.ts';
 
 export const GENESIS_HASH = '0'.repeat(64);
@@ -249,7 +253,41 @@ export class EidolonLedger {
         state_json TEXT NOT NULL
       );
 
-      PRAGMA user_version = 1;
+      CREATE TABLE IF NOT EXISTS diary_entries (
+        id TEXT PRIMARY KEY,
+        branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+        tick_seq INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        mood TEXT NOT NULL DEFAULT 'warm',
+        image_path TEXT NOT NULL DEFAULT '',
+        source_url TEXT NOT NULL DEFAULT '',
+        user_notes_json TEXT NOT NULL DEFAULT '[]',
+        created_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS wishlist_items (
+        id TEXT PRIMARY KEY,
+        branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+        tick_seq INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'open',
+        fulfilled_note TEXT NOT NULL DEFAULT '',
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS bookmarks (
+        id TEXT PRIMARY KEY,
+        branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        url TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        created_at_ms INTEGER NOT NULL
+      );
+
+      PRAGMA user_version = 2;
     `);
 
     this.ensureDefaultBranch();
@@ -1110,6 +1148,215 @@ export class EidolonLedger {
       recentReflections,
       recentDialogue,
     };
+  }
+
+  // ================= DIARY, WISHLIST & BOOKMARKS =================
+
+  addDiaryEntry(input: {
+    branchId: string;
+    tickSeq: number;
+    title: string;
+    content: string;
+    mood?: string;
+    imagePath?: string;
+    sourceUrl?: string;
+    nowMs?: number;
+  }): DiaryEntry {
+    const id = `diary-${randomUUID().slice(0, 8)}`;
+    const nowMs = input.nowMs ?? Date.now();
+    const entry: DiaryEntry = {
+      id,
+      branchId: input.branchId,
+      tickSeq: input.tickSeq,
+      title: input.title.trim() || '今日小记',
+      content: input.content.trim(),
+      mood: (input.mood || 'warm').trim(),
+      imagePath: (input.imagePath || '').trim(),
+      sourceUrl: (input.sourceUrl || '').trim(),
+      userNotes: [],
+      createdAtMs: nowMs,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO diary_entries
+         (id, branch_id, tick_seq, title, content, mood, image_path, source_url, user_notes_json, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?)`,
+      )
+      .run(
+        entry.id,
+        entry.branchId,
+        entry.tickSeq,
+        entry.title,
+        entry.content,
+        entry.mood,
+        entry.imagePath,
+        entry.sourceUrl,
+        entry.createdAtMs,
+      );
+    return entry;
+  }
+
+  listDiaryEntries(branchId: string, limit = 60): DiaryEntry[] {
+    const rows = this.db
+      .prepare('SELECT * FROM diary_entries WHERE branch_id = ? ORDER BY created_at_ms DESC LIMIT ?')
+      .all(branchId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      branchId: String(r.branch_id),
+      tickSeq: Number(r.tick_seq),
+      title: String(r.title),
+      content: String(r.content),
+      mood: String(r.mood || 'warm'),
+      imagePath: String(r.image_path || ''),
+      sourceUrl: String(r.source_url || ''),
+      userNotes: (() => {
+        try {
+          const parsed = JSON.parse(String(r.user_notes_json || '[]'));
+          return Array.isArray(parsed) ? (parsed as DiaryUserNote[]) : [];
+        } catch {
+          return [];
+        }
+      })(),
+      createdAtMs: Number(r.created_at_ms),
+    }));
+  }
+
+  addDiaryUserNote(branchId: string, diaryId: string, text: string, nowMs = Date.now()): DiaryEntry {
+    const trimmed = text.trim();
+    if (!trimmed) throw new Error('留言内容不能为空');
+    const row = this.db
+      .prepare('SELECT * FROM diary_entries WHERE branch_id = ? AND id = ?')
+      .get(branchId, diaryId) as Record<string, unknown> | undefined;
+    if (!row) throw new Error('未找到这篇日记');
+    const existing: DiaryUserNote[] = (() => {
+      try {
+        const parsed = JSON.parse(String(row.user_notes_json || '[]'));
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    })();
+    existing.push({ id: `note-${randomUUID().slice(0, 8)}`, text: trimmed, createdAtMs: nowMs });
+    this.db
+      .prepare('UPDATE diary_entries SET user_notes_json = ? WHERE branch_id = ? AND id = ?')
+      .run(JSON.stringify(existing), branchId, diaryId);
+    return this.listDiaryEntries(branchId, 200).find((d) => d.id === diaryId)!;
+  }
+
+  deleteDiaryEntry(branchId: string, diaryId: string): void {
+    this.db.prepare('DELETE FROM diary_entries WHERE branch_id = ? AND id = ?').run(branchId, diaryId);
+  }
+
+  addWish(input: {
+    branchId: string;
+    tickSeq: number;
+    title: string;
+    reason?: string;
+    nowMs?: number;
+  }): WishItem {
+    const id = `wish-${randomUUID().slice(0, 8)}`;
+    const nowMs = input.nowMs ?? Date.now();
+    const wish: WishItem = {
+      id,
+      branchId: input.branchId,
+      tickSeq: input.tickSeq,
+      title: input.title.trim(),
+      reason: (input.reason || '').trim(),
+      status: 'open',
+      fulfilledNote: '',
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+    };
+    if (!wish.title) throw new Error('愿望标题不能为空');
+    this.db
+      .prepare(
+        `INSERT INTO wishlist_items
+         (id, branch_id, tick_seq, title, reason, status, fulfilled_note, created_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, 'open', '', ?, ?)`,
+      )
+      .run(wish.id, wish.branchId, wish.tickSeq, wish.title, wish.reason, wish.createdAtMs, wish.updatedAtMs);
+    return wish;
+  }
+
+  listWishes(branchId: string): WishItem[] {
+    const rows = this.db
+      .prepare('SELECT * FROM wishlist_items WHERE branch_id = ? ORDER BY CASE status WHEN \'open\' THEN 0 WHEN \'fulfilled\' THEN 1 ELSE 2 END, updated_at_ms DESC')
+      .all(branchId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      branchId: String(r.branch_id),
+      tickSeq: Number(r.tick_seq),
+      title: String(r.title),
+      reason: String(r.reason || ''),
+      status: (r.status === 'fulfilled' || r.status === 'archived' ? r.status : 'open') as WishItem['status'],
+      fulfilledNote: String(r.fulfilled_note || ''),
+      createdAtMs: Number(r.created_at_ms),
+      updatedAtMs: Number(r.updated_at_ms),
+    }));
+  }
+
+  updateWishStatus(
+    branchId: string,
+    wishId: string,
+    status: 'open' | 'fulfilled' | 'archived',
+    fulfilledNote = '',
+    nowMs = Date.now(),
+  ): void {
+    this.db
+      .prepare('UPDATE wishlist_items SET status = ?, fulfilled_note = ?, updated_at_ms = ? WHERE branch_id = ? AND id = ?')
+      .run(status, fulfilledNote.trim(), nowMs, branchId, wishId);
+  }
+
+  addBookmark(input: {
+    branchId: string;
+    title: string;
+    url: string;
+    note?: string;
+    nowMs?: number;
+  }): BookmarkItem {
+    const url = input.url.trim();
+    if (!/^https?:\/\//i.test(url)) throw new Error('书签网址必须以 http:// 或 https:// 开头');
+    const existing = this.db
+      .prepare('SELECT id FROM bookmarks WHERE branch_id = ? AND url = ?')
+      .get(input.branchId, url) as { id: string } | undefined;
+    const nowMs = input.nowMs ?? Date.now();
+    if (existing) {
+      this.db
+        .prepare('UPDATE bookmarks SET title = ?, note = ?, created_at_ms = ? WHERE id = ?')
+        .run(input.title.trim() || url, (input.note || '').trim(), nowMs, existing.id);
+      return this.listBookmarks(input.branchId).find((b) => b.id === existing.id)!;
+    }
+    const id = `bm-${randomUUID().slice(0, 8)}`;
+    const item: BookmarkItem = {
+      id,
+      branchId: input.branchId,
+      title: input.title.trim() || url,
+      url,
+      note: (input.note || '').trim(),
+      createdAtMs: nowMs,
+    };
+    this.db
+      .prepare('INSERT INTO bookmarks (id, branch_id, title, url, note, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(item.id, item.branchId, item.title, item.url, item.note, item.createdAtMs);
+    return item;
+  }
+
+  listBookmarks(branchId: string): BookmarkItem[] {
+    const rows = this.db
+      .prepare('SELECT * FROM bookmarks WHERE branch_id = ? ORDER BY created_at_ms DESC')
+      .all(branchId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      branchId: String(r.branch_id),
+      title: String(r.title),
+      url: String(r.url),
+      note: String(r.note || ''),
+      createdAtMs: Number(r.created_at_ms),
+    }));
+  }
+
+  deleteBookmark(branchId: string, bookmarkId: string): void {
+    this.db.prepare('DELETE FROM bookmarks WHERE branch_id = ? AND id = ?').run(branchId, bookmarkId);
   }
 
   close(): void {
