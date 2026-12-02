@@ -18,6 +18,7 @@ import { homedir } from 'node:os';
 import { EidolonLedger } from '../core/ledger.ts';
 import { EidolonRuntime } from '../core/runtime.ts';
 import { validateCue } from '../core/cues.ts';
+import { exportEidolonBackup, restoreEidolonBackup } from '../core/backup.ts';
 import { ensureEnvTemplate, envFilePathOf, listDetectedEnvKeys, loadEidolonEnv } from '../core/env.ts';
 import { testModelConnection } from '../core/llm.ts';
 import type { AvatarCatalog, Cue, EidolonSettings, ModelSpec } from '../core/types.ts';
@@ -609,6 +610,60 @@ ipcMain.handle('eidolon:invoke', async (event, command: string, args: any = {}) 
     const dir = resolveSandboxRoot();
     if (!testMode) await shell.openPath(dir);
     return dir;
+  }
+  if (command === 'open_data_dir') {
+    if (!testMode) await shell.openPath(dataDir);
+    return dataDir;
+  }
+  if (command === 'backup_export') {
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+    const backupsDir = join(dataDir, 'backups');
+    mkdirSync(backupsDir, { recursive: true });
+    let targetPath = join(backupsDir, `eidolon-backup-${stamp}.eidolon.gz`);
+    if (args.choosePath && !testMode) {
+      const picked = await dialog.showSaveDialog(chatWin, {
+        title: '导出 Eidolon 记忆与日记备份包',
+        defaultPath: targetPath,
+        filters: [{ name: 'Eidolon 备份包', extensions: ['gz'] }],
+      });
+      if (picked.canceled || !picked.filePath) return { canceled: true };
+      targetPath = picked.filePath;
+    }
+    const manifest = exportEidolonBackup({
+      sourceDbPath: join(dataDir, 'eidolon.sqlite3'),
+      sandboxRoot: resolveSandboxRoot(),
+      outputFilePath: targetPath,
+      stripSecrets: args.stripSecrets !== false,
+    });
+    return { canceled: false, filePath: targetPath, manifest };
+  }
+  if (command === 'backup_import') {
+    if (testMode) return { canceled: true };
+    const picked = await dialog.showOpenDialog(chatWin, {
+      title: '选择 Eidolon 备份包 (.eidolon.gz) 恢复 / 迁移',
+      defaultPath: join(dataDir, 'backups'),
+      properties: ['openFile'],
+      filters: [{ name: 'Eidolon 备份包', extensions: ['gz'] }],
+    });
+    if (picked.canceled || !picked.filePaths[0]) return { canceled: true };
+    const sourceFile = picked.filePaths[0];
+    const dbPath = join(dataDir, 'eidolon.sqlite3');
+    const sandboxDir = resolveSandboxRoot();
+    runtime.stop();
+    qqClient.disconnect();
+    officialQqClient.disconnect();
+    ledger.close();
+    const res = restoreEidolonBackup({
+      backupFilePath: sourceFile,
+      targetDbPath: dbPath,
+      sandboxRoot: sandboxDir,
+      preserveCurrentSecrets: true,
+    });
+    app.relaunch();
+    app.exit(0);
+    return { canceled: false, ...res };
   }
   if (command === 'open_env_file') {
     const file = ensureEnvTemplate(dataDir);

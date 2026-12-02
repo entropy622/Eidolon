@@ -1340,6 +1340,64 @@ export function App() {
               </div>
 
               <div className="card">
+                <h2>数据备份与一键迁移</h2>
+                <p className="meta">
+                  打包她的全部记忆、聊天记录、哈希轨迹、图文日记本、相册截图、小愿望、书签与沙盒房间为一个单文件 <code>.eidolon.gz</code> 压缩包（默认自动脱敏移除 API Key 和密码，可放心存网盘或拷去新电脑 / Linux 服务器一键恢复）。
+                </p>
+                <div className="actions" style={{ marginTop: 12 }}>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() =>
+                      void run(async () => {
+                        const res = await window.eidolon.invoke('backup_export', { choosePath: false, stripSecrets: true });
+                        if (res?.filePath) {
+                          const s = res.manifest?.stats;
+                          setNotice(
+                            `✅ 已备份到 ${res.filePath}（含 ${s?.messages ?? 0} 条对话、${s?.diaries ?? 0} 篇日记、${s?.memories ?? 0} 条记忆、${s?.sandboxFiles ?? 0} 个房间文件）`,
+                          );
+                        }
+                      })
+                    }
+                  >
+                    一键快照备份
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() =>
+                      void run(async () => {
+                        const res = await window.eidolon.invoke('backup_export', { choosePath: true, stripSecrets: true });
+                        if (!res?.canceled && res?.filePath) {
+                          setNotice(`✅ 迁移备份包已导出至：${res.filePath}`);
+                        }
+                      })
+                    }
+                  >
+                    导出到指定位置…
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    onClick={() =>
+                      void run(async () => {
+                        await window.eidolon.invoke('backup_import');
+                      })
+                    }
+                  >
+                    从备份包恢复 / 迁移…
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    onClick={() => void run(() => window.eidolon.invoke('open_data_dir'))}
+                  >
+                    打开数据目录
+                  </button>
+                </div>
+              </div>
+
+              <div className="card">
                 <div className="row">
                   <span className="meta">退出程序将自动保存所有聊天记录与记忆。</span>
                   <button type="button" className="btn danger" onClick={() => void window.eidolon.invoke('window_action', { action: 'exit' })}>
