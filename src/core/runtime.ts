@@ -43,6 +43,8 @@ const EXTERNAL_BLOCKED_TOOLS = new Set([
   'sandbox_write',
   'sandbox_download_file',
   'memory_forget',
+  'browser_click',
+  'browser_type',
 ]);
 
 export class EidolonRuntime extends EventEmitter {
@@ -435,7 +437,12 @@ export class EidolonRuntime extends EventEmitter {
     // Keep full tool list in system prompt for 100% KV-cache stability across event kinds;
     // security is still strictly enforced via runtime hard-blocking below + dynamic tail notice.
     const availableTools = this.organs?.listTools() ?? [];
-    const restrictedTools = enforceExternalToolBlock ? [...EXTERNAL_BLOCKED_TOOLS] : [];
+    const restrictedSet = new Set<string>(enforceExternalToolBlock ? EXTERNAL_BLOCKED_TOOLS : []);
+    if (settings.worldBrowserReadOnly !== false) {
+      restrictedSet.add('browser_click');
+      restrictedSet.add('browser_type');
+    }
+    const restrictedTools = [...restrictedSet];
     const cycleWorldDashboard = this.getWorldDashboard?.();
     const workingObservations: Array<{ record: ToolCallRecord; fullOutput: string; imageDataUrl?: string }> = [];
     const interjectedUserMessages: Array<{ text: string; wallClockMs: number }> = [];

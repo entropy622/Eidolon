@@ -238,6 +238,7 @@ export interface EidolonSettings {
   sandboxEnabled: boolean;
   sandboxRoot: string;
   worldBrowserEnabled: boolean;
+  worldBrowserReadOnly: boolean;
   qqEnabled: boolean;
   qqMode: 'official' | 'onebot';
   qqBotAppId: string;

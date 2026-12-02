@@ -951,17 +951,34 @@ export function App() {
                   <div>
                     <h2>内置浏览器（自动保存登录状态）</h2>
                     <p className="meta">
-                      你在这里登录 B 站 / X / GitHub / 知乎 / 微博后，登录状态会一直保留，她醒来时可以自己去逛网页、看动态。
+                      你在这里登录 B 站 / X / GitHub / 知乎 / 微博后，登录状态会一直保留，她醒来时可以自己去逛网页、看动态。开启「只读模式」后她只能看网页、搜索和截图，无法发帖、评论或点赞。
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    className="btn"
-                    aria-pressed={settings.worldBrowserEnabled}
-                    onClick={() => void applySettingsPatch({ worldBrowserEnabled: !settings.worldBrowserEnabled }, '内置浏览器开关已更新')}
-                  >
-                    {settings.worldBrowserEnabled ? '已开启' : '已关闭'}
-                  </button>
+                  <div className="actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      aria-pressed={settings.worldBrowserReadOnly !== false}
+                      onClick={() =>
+                        void applySettingsPatch(
+                          { worldBrowserReadOnly: settings.worldBrowserReadOnly === false },
+                          settings.worldBrowserReadOnly === false
+                            ? '已开启浏览器只读模式（禁止发帖/评论/点击互动）'
+                            : '已关闭浏览器只读模式（允许桌面端点击与输入）',
+                        )
+                      }
+                    >
+                      只读模式：{settings.worldBrowserReadOnly !== false ? '已开启（防发帖）' : '已关闭（可交互）'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      aria-pressed={settings.worldBrowserEnabled}
+                      onClick={() => void applySettingsPatch({ worldBrowserEnabled: !settings.worldBrowserEnabled }, '内置浏览器开关已更新')}
+                    >
+                      {settings.worldBrowserEnabled ? '已开启' : '已关闭'}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="stat-box" style={{ marginTop: 12 }}>

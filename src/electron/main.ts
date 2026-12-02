@@ -106,6 +106,7 @@ const runtime = new EidolonRuntime({
       },
       worldBrowser: {
         enabled: s.worldBrowserEnabled,
+        readOnly: s.worldBrowserReadOnly !== false,
         currentUrl: worldBrowser?.getState().url || '',
       },
       sandbox: {
@@ -154,7 +155,12 @@ function syncOrgans() {
     organs.registerAll(createSandboxTools(resolveSandboxRoot));
   }
   if (s.worldBrowserEnabled && worldBrowser) {
-    organs.registerAll(createWorldBrowserTools(worldBrowser, { resolveAlbumDir }));
+    organs.registerAll(
+      createWorldBrowserTools(worldBrowser, {
+        resolveAlbumDir,
+        isReadOnly: () => ledger.getSettings().worldBrowserReadOnly !== false,
+      }),
+    );
   }
   if (s.qqEnabled && s.qqMode === 'official') {
     qqClient.configure({ enabled: false, wsUrl: s.qqWsUrl, accessToken: s.qqAccessToken, allowedTargets: s.qqAllowedTargets, allowPrivate: s.qqAllowPrivate !== false, adminIds: s.qqAdminIds });

@@ -82,11 +82,23 @@ test('browser_search and browser_screenshot attach multimodal image to cognitive
   };
 
   const registry = new DefaultOrganRegistry();
-  registry.registerAll(createWorldBrowserTools(mockDriver));
+  let readOnly = true;
+  registry.registerAll(createWorldBrowserTools(mockDriver, { isReadOnly: () => readOnly }));
 
   const searchRes = await registry.execute('browser_search', { query: '猎户座星云', engine: 'bilibili' });
   assert.equal(searchRes.ok, true);
   assert.match(openedUrls[0], /search\.bilibili\.com/);
+
+  // Read-only mode blocks click & type (posting/liking/commenting) while allowing browsing/search/screenshot
+  const blockedClick = await registry.execute('browser_click', { ref: 'e1' });
+  assert.equal(blockedClick.ok, false);
+  assert.match(blockedClick.output, /只读模式/);
+  const blockedType = await registry.execute('browser_type', { ref: 'e2', text: '发帖测试', submit: true });
+  assert.equal(blockedType.ok, false);
+  assert.match(blockedType.output, /只读模式/);
+  readOnly = false;
+  const allowedClick = await registry.execute('browser_click', { ref: 'e1' });
+  assert.equal(allowedClick.ok, true);
 
   const shotRes = await registry.execute('browser_screenshot', {});
   assert.equal(shotRes.ok, true);

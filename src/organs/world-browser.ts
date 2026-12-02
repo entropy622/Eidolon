@@ -98,8 +98,15 @@ const SEARCH_ENGINES: Record<string, (q: string) => string> = {
 
 export function createWorldBrowserTools(
   driver: WorldBrowserDriver,
-  options?: { resolveAlbumDir?: () => string },
+  options?: { resolveAlbumDir?: () => string; isReadOnly?: () => boolean },
 ): ToolDefinition[] {
+  const assertWritable = (toolName: string) => {
+    if (options?.isReadOnly?.()) {
+      throw new Error(
+        `内置浏览器当前处于「只读模式」，禁止调用 ${toolName} 进行点击互动、评论或发帖（只能打开、搜索、阅读、翻页与截图；可在「世界 → 内置浏览器」中调整）`,
+      );
+    }
+  };
   const tools: ToolDefinition[] = [
     {
       name: 'browser_open',
@@ -147,6 +154,7 @@ export function createWorldBrowserTools(
       description: '点击内置世界浏览器中的指定元素（传入 snapshot 返回的 ref 如 "e12"，或 CSS 选择器）',
       parameters: { ref: '必填，元素 ref（如 "e12"）或 CSS 选择器' },
       async execute(args) {
+        assertWritable('browser_click');
         const ref = String(args.ref ?? '').trim();
         if (!ref) throw new Error('ref 不能为空');
         const res = await driver.click(ref);
@@ -164,6 +172,7 @@ export function createWorldBrowserTools(
         submit: '可选布尔值，true 表示输入后按 Enter 提交',
       },
       async execute(args) {
+        assertWritable('browser_type');
         const ref = String(args.ref ?? '').trim();
         const text = String(args.text ?? '');
         if (!ref) throw new Error('ref 不能为空');
