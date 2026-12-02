@@ -1055,9 +1055,32 @@ export function App() {
                       <div className="stat-label">文件夹位置</div>
                       <div style={{ fontSize: 13, marginTop: 2 }}><code>{world.sandboxRoot}</code></div>
                     </div>
-                    <button type="button" className="btn" onClick={() => void run(() => window.eidolon.invoke('open_sandbox_folder'))}>
-                      打开文件夹
-                    </button>
+                    <div className="actions">
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={() =>
+                          void (async () => {
+                            try {
+                              const res = (await window.eidolon.invoke('import_sandbox_file')) as {
+                                canceled?: boolean;
+                                imported?: Array<{ rel: string }>;
+                              };
+                              if (!res?.canceled && res?.imported?.length) {
+                                setNotice(`已导入 ${res.imported.length} 个文件到书架：${res.imported.map((x) => x.rel).join('、')}`);
+                              }
+                            } catch (e) {
+                              setNotice(`导入失败：${e instanceof Error ? e.message : String(e)}`);
+                            }
+                          })()
+                        }
+                      >
+                        导入文档 / PDF 到书架
+                      </button>
+                      <button type="button" className="btn" onClick={() => void run(() => window.eidolon.invoke('open_sandbox_folder'))}>
+                        打开文件夹
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>

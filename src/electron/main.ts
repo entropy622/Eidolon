@@ -12,8 +12,8 @@ import {
   nativeImage,
   dialog,
 } from 'electron';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { EidolonLedger } from '../core/ledger.ts';
 import { EidolonRuntime } from '../core/runtime.ts';
@@ -733,6 +733,31 @@ ipcMain.handle('eidolon:invoke', async (event, command: string, args: any = {}) 
     const dir = resolveSandboxRoot();
     if (!testMode) await shell.openPath(dir);
     return dir;
+  }
+  if (command === 'import_sandbox_file') {
+    if (testMode) return { canceled: true };
+    const picked = await dialog.showOpenDialog(chatWin, {
+      title: '选择要放入她书架的本地文档 / PDF / 图片',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: '文档与书籍', extensions: ['pdf', 'txt', 'md', 'epub', 'docx', 'csv', 'json'] },
+        { name: '图片与表情包', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] },
+        { name: '全部文件', extensions: ['*'] },
+      ],
+    });
+    if (picked.canceled || !picked.filePaths.length) return { canceled: true, imported: [] };
+    const booksDir = join(resolveSandboxRoot(), 'books');
+    mkdirSync(booksDir, { recursive: true });
+    const imported: Array<{ rel: string; bytes: number }> = [];
+    for (const src of picked.filePaths) {
+      const st = statSync(src);
+      if (st.size > 150 * 1024 * 1024) continue;
+      const fname = basename(src);
+      const dest = join(booksDir, fname);
+      copyFileSync(src, dest);
+      imported.push({ rel: `books/${fname}`, bytes: st.size });
+    }
+    return { canceled: false, imported };
   }
   if (command === 'open_data_dir') {
     if (!testMode) await shell.openPath(dataDir);

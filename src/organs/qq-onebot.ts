@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { extname, join } from 'node:path';
+import { dirname, extname, join } from 'node:path';
 import type { ToolDefinition } from './types.ts';
 import { confineToRoom, ensureSandboxRoom } from './sandbox.ts';
 
@@ -519,6 +519,11 @@ export class OneBotQqClient extends EventEmitter {
                       return `[图片${imgUrl ? `: ${imgUrl}` : ''}]`;
                     }
                     if (seg.type === 'face') return `[QQ表情:${seg.data?.id ?? ''}]`;
+                    if (seg.type === 'file') {
+                      const fName = String(seg.data?.name || seg.data?.file || '未知文件');
+                      const fId = String(seg.data?.file_id || seg.data?.id || '');
+                      return `[文件: ${fName}${fId ? ` (file_id=${fId})` : ''}]`;
+                    }
                     if (seg.type === 'at') {
                       const atQq = String(seg.data?.qq ?? '').trim();
                       if (this.selfId && atQq === this.selfId) mentionsSelf = true;
@@ -1048,6 +1053,129 @@ export class OneBotQqClient extends EventEmitter {
             'utf8',
           );
           return `QQ 收藏表情同步完成：拉取到 ${urls.length} 条，新下载 ${added} 张，已存在跳过 ${skipped} 张${failed ? `，失败 ${failed} 张` : ''}，保存在 stickers/qq_favorites/。`;
+        },
+      },
+      {
+        name: 'qq_list_group_files',
+        organ: 'qq',
+        description:
+          '查看指定白名单 QQ 群的群文件与文件夹列表（NapCat / OneBot 扩展 API），方便找到群友上传的 PDF/文档并用 qq_download_file 下载到书架！',
+        parameters: {
+          groupId: '必填，QQ 群号',
+          folderId: '可选，子文件夹 folder_id（留空查看根目录）',
+        },
+        execute: async (args) => {
+          const groupId = Number(args.groupId);
+          if (!Number.isFinite(groupId)) throw new Error('groupId 必须是数字群号');
+          this.assertChannelAllowed('group', String(groupId));
+          const folderId = String(args.folderId ?? '').trim();
+          const res = folderId
+            ? await this.callAction('get_group_files_by_folder', { group_id: groupId, folder_id: folderId }, 15_000)
+            : await this.callAction('get_group_root_files', { group_id: groupId }, 15_000);
+          const folders = Array.isArray(res?.folders) ? res.folders : [];
+          const files = Array.isArray(res?.files) ? res.files : [];
+          const fmtSize = (b: number) =>
+            b >= 1024 * 1024 ? `${(b / (1024 * 1024)).toFixed(2)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`;
+          const { channelLabel } = this.formatChannelLabel('group', String(groupId));
+          return [
+            `=== ${channelLabel} 群文件${folderId ? ` (文件夹 ${folderId})` : '（根目录）'} ===`,
+            folders.length
+              ? '【文件夹】\n' +
+                folders
+                  .slice(0, 30)
+                  .map((f: any) => `- [DIR] ${f.folder_name} (folder_id=${f.folder_id}, ${f.total_file_count ?? '?'}个文件)`)
+                  .join('\n')
+              : '',
+            files.length
+              ? '【文件】\n' +
+                files
+                  .slice(0, 40)
+                  .map(
+                    (f: any) =>
+                      `- ${f.file_name} (${fmtSize(Number(f.file_size || 0))}) | file_id=${f.file_id} | busid=${f.busid ?? 102}`,
+                  )
+                  .join('\n')
+              : '(当前目录没有文件)',
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+        },
+      },
+      {
+        name: 'qq_download_file',
+        organ: 'qq',
+        description:
+          '从 QQ 群文件或 QQ 聊天消息中下载文档/PDF/文本到你的沙盒书架（默认保存到 books/，上限 100MB），下载后即可用 sandbox_pdf_info / sandbox_read_pdf / sandbox_read 阅读！',
+        parameters: {
+          fileId: '必填，文件 file_id（可从 qq_list_group_files 或消息里的 [文件: ...(file_id=...)] 获取）',
+          groupId: '可选，若是 QQ 群文件则填群号',
+          busid: '可选，群文件 busid（默认 102）',
+          saveAs: '可选，保存到沙盒的相对路径（如 "books/wa2.pdf"，默认自动按原文件名存进 books/）',
+        },
+        execute: async (args) => {
+          if (!resolveRoom) throw new Error('当前未挂载沙盒房间，无法保存下载的文件');
+          const root = ensureSandboxRoom(resolveRoom());
+          const fileId = String(args.fileId ?? '').trim();
+          if (!fileId) throw new Error('fileId 不能为空');
+          const groupIdRaw = args.groupId !== undefined && args.groupId !== '' ? String(args.groupId).trim() : '';
+          const busid = typeof args.busid === 'number' ? args.busid : 102;
+
+          let downloadUrl = '';
+          let detectedName = '';
+
+          if (groupIdRaw) {
+            const gid = Number(groupIdRaw);
+            if (!Number.isFinite(gid)) throw new Error('groupId 必须是数字群号');
+            this.assertChannelAllowed('group', String(gid));
+            const res = await this.callAction('get_group_file_url', { group_id: gid, file_id: fileId, busid }, 20_000);
+            downloadUrl = String(res?.url || '').trim();
+          }
+
+          if (!downloadUrl) {
+            const res = await this.callAction('get_file', { file_id: fileId }, 25_000).catch(() => null);
+            if (res?.url && /^https?:\/\//i.test(String(res.url))) {
+              downloadUrl = String(res.url).trim();
+            }
+            if (res?.file_name) detectedName = String(res.file_name).trim();
+            if (!downloadUrl && res?.base64) {
+              const buf = Buffer.from(String(res.base64), 'base64');
+              if (buf.length > 100 * 1024 * 1024) throw new Error('文件超过 100MB 上限');
+              const fname = (detectedName || `${fileId.replace(/[^a-zA-Z0-9._-]/g, '_')}.bin`).replace(/[\\/]/g, '_');
+              const saveRel = String(args.saveAs ?? '').trim() || `books/${fname}`;
+              const dest = confineToRoom(root, saveRel);
+              mkdirSync(dirname(dest), { recursive: true });
+              writeFileSync(dest, buf);
+              return `已下载 QQ 文件到 ${saveRel}（${(buf.length / 1024).toFixed(1)} KB）。`;
+            }
+          }
+
+          if (!downloadUrl || !/^https?:\/\//i.test(downloadUrl)) {
+            throw new Error('未能从 OneBot 获取到可用的文件下载链接（可能文件已过期或当前后端未返回 URL）');
+          }
+
+          const resp = await fetch(downloadUrl, { signal: AbortSignal.timeout(60_000) });
+          if (!resp.ok) throw new Error(`下载 QQ 文件失败：HTTP ${resp.status}`);
+          const buf = Buffer.from(await resp.arrayBuffer());
+          if (buf.length > 100 * 1024 * 1024) throw new Error('文件超过 100MB 上限');
+
+          if (!detectedName) {
+            const cd = resp.headers.get('content-disposition') || '';
+            const m = cd.match(/filename\*?=(?:UTF-8''|")?([^";\r\n]+)/i);
+            if (m) {
+              try {
+                detectedName = decodeURIComponent(m[1].replace(/"/g, '').trim());
+              } catch {
+                detectedName = m[1].replace(/"/g, '').trim();
+              }
+            }
+          }
+          const safeName = (detectedName || `qq_file_${Date.now()}.bin`).replace(/[<>:"/\\|?*]/g, '_');
+          const saveRel = String(args.saveAs ?? '').trim() || `books/${safeName}`;
+          const dest = confineToRoom(root, saveRel);
+          mkdirSync(dirname(dest), { recursive: true });
+          writeFileSync(dest, buf);
+          const isPdf = extname(dest).toLowerCase() === '.pdf';
+          return `已将 QQ 文件下载到沙盒：${saveRel}（${(buf.length / 1024).toFixed(1)} KB）。${isPdf ? '接下来可用 sandbox_pdf_info / sandbox_read_pdf / sandbox_search_pdf 阅读！' : '接下来可用 sandbox_read 阅读！'}`;
         },
       },
       {

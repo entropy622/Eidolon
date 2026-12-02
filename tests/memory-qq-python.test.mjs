@@ -458,3 +458,89 @@ test('worldDashboard live gauge and direct QQ incoming image vision work without
     ledger.close();
   }
 });
+
+test('PDF info/read/search, safe local doc import, and QQ group file download tools work end-to-end', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'eidolon-pdf-doc-'));
+  const extDir = mkdtempSync(join(tmpdir(), 'eidolon-ext-src-'));
+  try {
+    const organs = new DefaultOrganRegistry();
+    organs.registerAll(createSandboxTools(() => dir));
+
+    // Create a real 2-page PDF via sandbox_python (using pymupdf) and test sandbox_pdf_info / read / search
+    const makePdfRes = await organs.execute('sandbox_python', {
+      code: [
+        'import pymupdf',
+        'doc = pymupdf.open()',
+        'p1 = doc.new_page()',
+        'p1.insert_text((72, 72), "WHITE ALBUM 2 Introductory Chapter page one")',
+        'p2 = doc.new_page()',
+        'p2.insert_text((72, 72), "CODA Airport Farewell Scene keyword_alpha")',
+        'doc.set_toc([[1, "Introductory Chapter", 1], [1, "CODA", 2]])',
+        'doc.save("books/sample_wa2.pdf")',
+        'doc.close()',
+        'print("PDF_CREATED")',
+      ].join('\n'),
+    });
+    assert.equal(makePdfRes.ok, true);
+    assert.match(makePdfRes.output, /PDF_CREATED/);
+
+    const infoRes = await organs.execute('sandbox_pdf_info', { path: 'books/sample_wa2.pdf' });
+    assert.equal(infoRes.ok, true);
+    assert.match(infoRes.output, /总页数：2 页/);
+    assert.match(infoRes.output, /CODA/);
+
+    const readRes = await organs.execute('sandbox_read_pdf', { path: 'books/sample_wa2.pdf', startPage: 2, endPage: 2 });
+    assert.equal(readRes.ok, true);
+    assert.match(readRes.output, /Airport Farewell/);
+
+    const searchRes = await organs.execute('sandbox_search_pdf', { path: 'books/sample_wa2.pdf', query: 'keyword_alpha' });
+    assert.equal(searchRes.ok, true);
+    assert.match(searchRes.output, /第 2 页/);
+
+    // Safe local file import: accepts normal .txt, blocks sensitive .env
+    const goodNote = join(extDir, 'reading_note.txt');
+    const badEnv = join(extDir, '.env');
+    writeFileSync(goodNote, '白色相簿2 读书笔记', 'utf8');
+    writeFileSync(badEnv, 'API_KEY=secret', 'utf8');
+
+    const okImport = await organs.execute('sandbox_import_local_file', { sourcePath: goodNote });
+    assert.equal(okImport.ok, true);
+    assert.ok(existsSync(join(dir, 'books', 'reading_note.txt')));
+
+    const blockedImport = await organs.execute('sandbox_import_local_file', { sourcePath: badEnv });
+    assert.equal(blockedImport.ok, false);
+    assert.match(blockedImport.output, /安全策略拦截|不支持/);
+
+    // QQ group file list & download tools
+    const qq = new OneBotQqClient();
+    qq.configure({ enabled: false, wsUrl: 'ws://127.0.0.1:3001', accessToken: '', allowedTargets: '10001' });
+    qq.callAction = async (action) => {
+      if (action === 'get_group_root_files') {
+        return {
+          folders: [{ folder_id: '/f1', folder_name: '资料', total_file_count: 2 }],
+          files: [{ file_id: '/wa2.txt', file_name: 'wa2.txt', file_size: 2048, busid: 102 }],
+        };
+      }
+      if (action === 'get_group_file_url') return { url: '' };
+      if (action === 'get_file') {
+        return { file_name: 'wa2.txt', base64: Buffer.from('冬马和纱与小木曾雪菜', 'utf8').toString('base64') };
+      }
+      return {};
+    };
+    organs.registerAll(qq.createTools({ resolveSandboxRoot: () => dir }));
+
+    const listFilesRes = await organs.execute('qq_list_group_files', { groupId: '10001' });
+    assert.equal(listFilesRes.ok, true);
+    assert.match(listFilesRes.output, /wa2\.txt/);
+
+    const blockedListRes = await organs.execute('qq_list_group_files', { groupId: '99999' });
+    assert.equal(blockedListRes.ok, false);
+
+    const dlRes = await organs.execute('qq_download_file', { groupId: '10001', fileId: '/wa2.txt' });
+    assert.equal(dlRes.ok, true);
+    assert.ok(existsSync(join(dir, 'books', 'wa2.txt')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(extDir, { recursive: true, force: true });
+  }
+});
