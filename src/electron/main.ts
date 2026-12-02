@@ -424,6 +424,7 @@ ipcMain.handle('eidolon:invoke', async (event, command: string, args: any = {}) 
     uiState.avatarState = ledger.getAvatarState(runtime.getBranchId());
     sendAll('avatar-settings', { scale: ledger.getSettings().petScale || 1 });
     sendAll('avatar-state', { layers: uiState.avatarState.layers });
+    if (!testMode && petWin && !petWin.isDestroyed()) petWin.showInactive();
     publishState();
     return;
   }
@@ -803,6 +804,10 @@ if (!app.requestSingleInstanceLock()) {
     runtime.start();
     applyWindowSettings();
     await chatWin.loadURL('eidolon-app://app/');
+    if (!testMode && !chatWin.isDestroyed()) {
+      chatWin.show();
+      chatWin.focus();
+    }
     void loadPet(ledger.getSettings().avatar || 'deepseek');
 
     if (testMode) {
