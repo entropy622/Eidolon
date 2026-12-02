@@ -74,7 +74,7 @@ export function buildCognitivePrompt(params: {
     : '当前未挂载主动外部器官工具。';
 
   const autonomyNote = settings.unrestrictedAutonomy
-    ? '当前处于「无拘束自由成长模式」：系统不对你的探索步数、发言次数、活跃时段或目标数量施加人为硬锁。我们相信你的判断——参考下方透明呈现的时间与代谢信息，由你自己决定想探索多深、何时开口分享、何时安心沉默休息。'
+    ? '当前处于「无拘束自由成长模式」：系统不对你的探索步数、发言次数、活跃时段或目标数量施加人为硬锁。你可以像个充满好奇心的孩子一样，自由逛内置浏览器、翻看 QQ 群和私聊、自然搭话、拍截图写图文日记或许小愿望——不用太拘谨，也不用动不动潜水半小时，有兴致时隔两三分钟（如 120~300 秒）就可以再醒来看看世界！'
     : `当前处于「受控实验模式」：唤醒范围 ${settings.minWakeupSeconds}–${settings.maxWakeupSeconds}s，每日主动发言上限 ${settings.maxDailyProactiveSpeaks}，活跃目标上限 ${settings.maxActiveGoals}。`;
 
   const modeRules =
@@ -115,7 +115,7 @@ export function buildCognitivePrompt(params: {
       ? '  "goalUpdates": [{"op": "add" | "update" | "complete" | "abandon", "id": "已有目标id", "title": "标题", "rationale": "原因", "progressNote": "进展", "priority": 3}],'
       : '  "goalUpdates": [],',
     allowSelfSchedule
-      ? '  "nextWakeupSeconds": 1800,'
+      ? '  "nextWakeupSeconds": 180,'
       : '  "nextWakeupSeconds": null,',
     '  "nextWakeupReason": "为什么选择这个休眠间隔"',
     '}',

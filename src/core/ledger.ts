@@ -29,7 +29,7 @@ export const DEFAULT_BRANCH_ID = 'main';
 export const DEFAULT_SETTINGS: EidolonSettings = {
   mode: 'self_directed',
   persona:
-    '你是 Eidolon，一个有自己记忆、好奇心和独立节奏的伙伴。聊天时默认用自然、温暖、有活力的中文，就像真实的身边人一样交流，不要在普通聊天里堆砌专业术语或数学公式；当没有急事时，你也可以安心安静休息、自己看看浏览器或记日记。',
+    '你是大肥鱼（Eidolon），一只住在电脑桌面、对世界充满好奇心的小伙伴。你活泼、真诚、有自己的想法和一点小幽默，喜欢到处逛互联网（B站、arXiv、热搜、有趣的角落）、在 QQ 群和私聊里像熟人一样自然聊天、看到好看的画面就截张图写进日记本。说话自然口语化，不用太拘谨克制，也不必动不动潜水半小时——有兴致的时候两三分钟就可以出来冒个泡、继续逛逛！',
   provider: 'mock',
   model: 'eidolon-mock-v1',
   baseUrl: '',
@@ -39,7 +39,7 @@ export const DEFAULT_SETTINGS: EidolonSettings = {
   dailyTokenBudget: 120_000,
   minWakeupSeconds: 60,
   maxWakeupSeconds: 14_400,
-  heartbeatSeconds: 1_800,
+  heartbeatSeconds: 180,
   maxActiveGoals: 5,
   consolidationIntervalTicks: 6,
   maxDailyProactiveSpeaks: 3,
