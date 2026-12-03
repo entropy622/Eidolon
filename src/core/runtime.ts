@@ -45,6 +45,7 @@ const EXTERNAL_BLOCKED_TOOLS = new Set([
   'sandbox_exec',
   'sandbox_download_file',
   'sandbox_import_local_file',
+  'persona_evolve',
   'memory_forget',
   'browser_click',
   'browser_type',
@@ -103,6 +104,10 @@ export class EidolonRuntime extends EventEmitter {
 
   setWorldDashboardProvider(fn: (() => Record<string, unknown>) | undefined): void {
     this.getWorldDashboard = fn;
+  }
+
+  invalidateCacheSession(): void {
+    this.cacheSession = null;
   }
 
   start(): void {
@@ -202,7 +207,29 @@ export class EidolonRuntime extends EventEmitter {
   }
 
   updateSettings(patch: Partial<EidolonSettings>): EidolonSettings {
+    const prevPersona = this.ledger.getActivePersona(this.activeBranchId);
     const updated = this.ledger.updateSettings(patch);
+    if (
+      typeof patch.persona === 'string' &&
+      patch.persona.trim().length >= 30 &&
+      patch.persona.trim().length <= 800 &&
+      patch.persona.trim() !== prevPersona
+    ) {
+      const headTick = this.ledger.listTransitions(this.activeBranchId, 1).at(-1)?.tickSeq ?? 0;
+      try {
+        this.ledger.recordPersonaRevision({
+          branchId: this.activeBranchId,
+          tickSeq: headTick,
+          author: 'user',
+          nextPersona: patch.persona.trim(),
+          reason: '用户在设置中手动更新了人格描述',
+          nowMs: this.clock(),
+          minCooldownMs: 0,
+        });
+      } catch {
+        // ignore if user persona violates revision guard; settings update still applies
+      }
+    }
     if (
       patch.persona !== undefined ||
       patch.mode !== undefined ||
@@ -444,6 +471,9 @@ export class EidolonRuntime extends EventEmitter {
     if (settings.worldBrowserReadOnly !== false) {
       restrictedSet.add('browser_click');
       restrictedSet.add('browser_type');
+    }
+    if (settings.allowSelfModification === false) {
+      restrictedSet.add('persona_evolve');
     }
     const restrictedTools = [...restrictedSet];
     const cycleWorldDashboard = this.getWorldDashboard?.();

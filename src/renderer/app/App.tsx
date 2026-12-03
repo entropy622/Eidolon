@@ -10,6 +10,7 @@ import type {
   ExperimentMode,
   GoalItem,
   MemoryItem,
+  PersonaRevision,
   ProviderId,
   RuntimeSnapshot,
   TransitionRecord,
@@ -43,6 +44,8 @@ interface AppState {
   diaryEntries?: DiaryEntry[];
   wishes?: WishItem[];
   bookmarks?: BookmarkItem[];
+  personaRevisions?: PersonaRevision[];
+  activePersona?: string;
   world: WorldState;
   envKeys?: Record<string, boolean>;
   envFilePath?: string;
@@ -1370,6 +1373,19 @@ export function App() {
                     <button
                       type="button"
                       className="btn"
+                      aria-pressed={settingsDraft.allowSelfModification !== false}
+                      onClick={() =>
+                        setSettingsDraft({
+                          ...settingsDraft,
+                          allowSelfModification: settingsDraft.allowSelfModification === false,
+                        })
+                      }
+                    >
+                      自主演化人格（Self-Modification）：{settingsDraft.allowSelfModification !== false ? '开启' : '关闭'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
                       aria-pressed={settingsDraft.unrestrictedAutonomy}
                       onClick={() => setSettingsDraft({ ...settingsDraft, unrestrictedAutonomy: !settingsDraft.unrestrictedAutonomy })}
                     >
@@ -1390,6 +1406,45 @@ export function App() {
                     保存全部设置
                   </button>
                 </div>
+
+                {(appState.personaRevisions?.length ?? 0) > 0 && (
+                  <div className="stat-box" style={{ marginTop: 14 }}>
+                    <div className="stat-label">人格演化史（共 {appState.personaRevisions!.length} 次记录 · 仅作用于人格层，不影响安全内核）</div>
+                    {appState.personaRevisions!.slice(0, 8).map((rev) => (
+                      <div key={rev.id} style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid #e2e8f0' }}>
+                        <div className="row">
+                          <div style={{ fontSize: 12, fontWeight: 600 }}>
+                            {rev.author === 'self' ? '🐟 自主演化' : rev.author === 'rollback' ? '↩️ 回滚' : '👤 手动编辑'}
+                            {' · '}
+                            <span className="meta">
+                              {new Date(rev.createdAtMs).toLocaleString('zh-CN')} · tick #{rev.tickSeq}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn ghost"
+                            style={{ minHeight: 26, padding: '2px 10px', fontSize: 12 }}
+                            onClick={() =>
+                              void run(
+                                () => window.eidolon.invoke('rollback_persona', { revisionId: rev.id }),
+                                `已回滚到 ${rev.id} 之前的人格版本`,
+                              )
+                            }
+                          >
+                            回滚至此版之前
+                          </button>
+                        </div>
+                        <p className="meta" style={{ margin: '4px 0' }}>
+                          <b>动机：</b>
+                          {rev.reason}
+                        </p>
+                        <p style={{ margin: '4px 0 0', fontSize: 12.5, lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
+                          {rev.nextPersona}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="card">

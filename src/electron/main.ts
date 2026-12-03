@@ -150,6 +150,7 @@ function syncOrgans() {
       getBranchId: () => runtime.getBranchId(),
       resolveSandboxRoot,
       onChanged: () => publishState(),
+      onPersonaChanged: () => runtime.invalidateCacheSession(),
     }),
   );
   organs.registerAll(
@@ -262,6 +263,8 @@ function buildAppState() {
     diaryEntries: ledger.listDiaryEntries(branchId, 60),
     wishes: ledger.listWishes(branchId),
     bookmarks: ledger.listBookmarks(branchId),
+    personaRevisions: ledger.listPersonaRevisions(branchId, 30),
+    activePersona: ledger.getActivePersona(branchId),
     avatarRegistry: readAvatarRegistry(root).avatars,
     envKeys: listDetectedEnvKeys(),
     envFilePath: envFilePathOf(dataDir),
@@ -960,6 +963,14 @@ ipcMain.handle('eidolon:invoke', async (event, command: string, args: any = {}) 
   if (command === 'bookmark_delete') {
     const branchId = runtime.getBranchId();
     ledger.deleteBookmark(branchId, String(args.bookmarkId || ''));
+    publishState();
+    return buildAppState();
+  }
+  if (command === 'rollback_persona') {
+    const branchId = runtime.getBranchId();
+    const headTick = ledger.listTransitions(branchId, 1).at(-1)?.tickSeq ?? 0;
+    ledger.rollbackPersonaRevision(branchId, String(args.revisionId || ''), headTick);
+    runtime.invalidateCacheSession();
     publishState();
     return buildAppState();
   }

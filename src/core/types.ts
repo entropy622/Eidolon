@@ -234,6 +234,7 @@ export interface EidolonSettings {
   dnd: boolean;
   autonomousEnabled: boolean;
   unrestrictedAutonomy: boolean;
+  allowSelfModification: boolean;
   maxToolStepsPerTick: number; // 0 = unlimited
   sandboxEnabled: boolean;
   sandboxRoot: string;
@@ -326,5 +327,16 @@ export interface BookmarkItem {
   title: string;
   url: string;
   note: string;
+  createdAtMs: number;
+}
+
+export interface PersonaRevision {
+  id: string;
+  branchId: string;
+  tickSeq: number;
+  author: 'self' | 'user' | 'rollback';
+  previousPersona: string;
+  nextPersona: string;
+  reason: string;
   createdAtMs: number;
 }

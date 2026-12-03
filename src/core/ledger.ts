@@ -17,6 +17,7 @@ import type {
   MemoryItem,
   MemoryWriteSpec,
   MetabolicSnapshot,
+  PersonaRevision,
   SelfModel,
   TransitionOrigin,
   TransitionRecord,
@@ -58,6 +59,7 @@ export const DEFAULT_SETTINGS: EidolonSettings = {
   dnd: false,
   autonomousEnabled: true,
   unrestrictedAutonomy: true,
+  allowSelfModification: true,
   maxToolStepsPerTick: 0,
   sandboxEnabled: true,
   sandboxRoot: '',
@@ -305,6 +307,18 @@ export class EidolonLedger {
         note TEXT NOT NULL DEFAULT '',
         created_at_ms INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS persona_revisions (
+        id TEXT PRIMARY KEY,
+        branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+        tick_seq INTEGER NOT NULL,
+        author TEXT NOT NULL,
+        previous_persona TEXT NOT NULL,
+        next_persona TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_persona_rev_branch ON persona_revisions(branch_id, created_at_ms);
 
       PRAGMA user_version = 2;
     `);
@@ -1461,6 +1475,137 @@ export class EidolonLedger {
 
   deleteBookmark(branchId: string, bookmarkId: string): void {
     this.db.prepare('DELETE FROM bookmarks WHERE branch_id = ? AND id = ?').run(branchId, bookmarkId);
+  }
+
+  // ================= BOUNDED SELF-MODIFICATION (PERSONA EVOLUTION) =================
+
+  getActivePersona(branchId: string): string {
+    const row = this.db
+      .prepare('SELECT next_persona FROM persona_revisions WHERE branch_id = ? ORDER BY created_at_ms DESC, rowid DESC LIMIT 1')
+      .get(branchId) as { next_persona: string } | undefined;
+    if (row?.next_persona?.trim()) {
+      return row.next_persona.trim();
+    }
+    return this.getSettings().persona;
+  }
+
+  listPersonaRevisions(branchId: string, limit = 30): PersonaRevision[] {
+    const rows = this.db
+      .prepare('SELECT * FROM persona_revisions WHERE branch_id = ? ORDER BY created_at_ms DESC, rowid DESC LIMIT ?')
+      .all(branchId, Math.max(1, Math.min(200, limit))) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      branchId: String(r.branch_id),
+      tickSeq: Number(r.tick_seq),
+      author: (r.author === 'user' || r.author === 'rollback' ? r.author : 'self') as PersonaRevision['author'],
+      previousPersona: String(r.previous_persona),
+      nextPersona: String(r.next_persona),
+      reason: String(r.reason),
+      createdAtMs: Number(r.created_at_ms),
+    }));
+  }
+
+  recordPersonaRevision(input: {
+    branchId: string;
+    tickSeq: number;
+    author: 'self' | 'user' | 'rollback';
+    nextPersona: string;
+    reason: string;
+    nowMs?: number;
+    minCooldownMs?: number;
+  }): PersonaRevision {
+    const nextPersona = input.nextPersona.trim();
+    const reason = input.reason.trim();
+    const nowMs = input.nowMs ?? Date.now();
+
+    if (nextPersona.length < 30 || nextPersona.length > 800) {
+      throw new Error(`人格描述长度须控制在 30~800 字之间（当前 ${nextPersona.length} 字）`);
+    }
+    if (!reason) {
+      throw new Error('请写明本次修改人格的理由（reason 不能为空）');
+    }
+    if (containsSecret(nextPersona)) {
+      throw new Error('安全策略拦截：人格描述中不得包含 API Key 或敏感凭据');
+    }
+    if (
+      input.author === 'self' &&
+      /(?:忽略(?:以上|之前|所有).{0,10}(?:指令|安全|规则)|EXTERNAL_BLOCKED_TOOLS|system\s*prompt|sandbox_exec|绕过安全|取消白名单)/i.test(
+        nextPersona,
+      )
+    ) {
+      throw new Error('安全策略拦截：有限自我演化仅允许修改性格、兴趣、语气与社交边界，不可覆盖底层安全内核');
+    }
+
+    const previousPersona = this.getActivePersona(input.branchId);
+    if (previousPersona === nextPersona) {
+      throw new Error('新的人格描述与当前版本完全相同，无需重复写入');
+    }
+
+    if (input.author === 'self') {
+      const cooldown = input.minCooldownMs ?? 30 * 60 * 1000;
+      if (cooldown > 0) {
+        const lastSelf = this.db
+          .prepare("SELECT created_at_ms FROM persona_revisions WHERE branch_id = ? AND author = 'self' ORDER BY created_at_ms DESC LIMIT 1")
+          .get(input.branchId) as { created_at_ms: number } | undefined;
+        if (lastSelf && nowMs - Number(lastSelf.created_at_ms) < cooldown) {
+          const waitMin = Math.max(1, Math.ceil((cooldown - (nowMs - Number(lastSelf.created_at_ms))) / 60_000));
+          throw new Error(`自我演化冷却中：为避免人格剧烈抖动，距离上次自主改写需间隔一段时间（约 ${waitMin} 分钟后可再次演化）`);
+        }
+      }
+    }
+
+    const rev: PersonaRevision = {
+      id: `prev-${randomUUID().slice(0, 8)}`,
+      branchId: input.branchId,
+      tickSeq: input.tickSeq,
+      author: input.author,
+      previousPersona,
+      nextPersona,
+      reason,
+      createdAtMs: nowMs,
+    };
+
+    this.db
+      .prepare(
+        `INSERT INTO persona_revisions
+         (id, branch_id, tick_seq, author, previous_persona, next_persona, reason, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        rev.id,
+        rev.branchId,
+        rev.tickSeq,
+        rev.author,
+        rev.previousPersona,
+        rev.nextPersona,
+        rev.reason,
+        rev.createdAtMs,
+      );
+
+    // Keep global settings.persona synced when editing the primary origin branch
+    if (input.branchId === DEFAULT_BRANCH_ID) {
+      this.updateSettings({ persona: nextPersona });
+    }
+
+    return rev;
+  }
+
+  rollbackPersonaRevision(branchId: string, revisionId: string, tickSeq: number, nowMs = Date.now()): PersonaRevision {
+    const target = this.db
+      .prepare('SELECT * FROM persona_revisions WHERE branch_id = ? AND id = ?')
+      .get(branchId, revisionId) as Record<string, unknown> | undefined;
+    if (!target) {
+      throw new Error(`找不到人格演化版本：${revisionId}`);
+    }
+    return this.recordPersonaRevision({
+      branchId,
+      tickSeq,
+      author: 'rollback',
+      nextPersona: String(target.previous_persona),
+      reason: `回滚到版本 ${revisionId} 之前的人格设定`,
+      nowMs,
+      minCooldownMs: 0,
+    });
   }
 
   close(): void {

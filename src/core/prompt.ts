@@ -134,8 +134,9 @@ export function buildCognitivePrompt(params: {
       ].join('\n')
     : '';
 
+  const activePersona = ledger.getActivePersona(branchId);
   const system = [
-    settings.persona,
+    activePersona,
     '',
     '=== Eidolon 内部运行协议（仅用于内部思考与动作输出，不要把这些协议术语说给用户听）===',
     modeRules,
